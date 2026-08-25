@@ -1,4 +1,5 @@
 #!/bin/bash
+set -Eeo pipefail
 
 # ================= Default Configuration =================
 # Genome Paths
@@ -40,7 +41,7 @@ usage() {
     echo "  -f  Fold 0 JSON         [Default: $DEFAULT_FOLDS_JSON]"
     echo "  -d  Folds Directory     [Default: $DEFAULT_FOLDS_DIR]"
     echo "  -h  Show this help message"
-    exit 1
+    exit "${1:-1}"
 }
 
 # ================= Argument Parsing =================
@@ -55,21 +56,63 @@ while getopts "i:g:c:l:f:d:b:st:h" opt; do
         b) BIAS_FRAGMENTS="$OPTARG" ;;
         s) ENABLE_DOWNSAMPLE=true ;;
         t) TARGET_PEAKS="$OPTARG" ;;
-        h) usage ;;
-        *) usage ;;
+        h) usage 0 ;;
+        *) usage 1 ;;
     esac
 done
 
 # Validation
 if [[ -z "$INPUT_FILE" ]]; then
     echo "Error: Input file (-i) is required."
-    usage
+    usage 1
 fi
 
 if [ ! -f "$INPUT_FILE" ]; then
     echo "Error: Input file '$INPUT_FILE' not found."
     exit 1
 fi
+
+case "$TARGET_PEAKS" in
+    ''|*[!0-9]*|0) echo "Error: target peak count must be a positive integer: $TARGET_PEAKS" >&2; exit 1 ;;
+esac
+for required_file in "$GENOME_FA" "$CHROM_SIZES" "$BLACKLIST" "$FOLDS_JSON"; do
+    [ -f "$required_file" ] || { echo "Error: Required file not found: $required_file" >&2; exit 1; }
+done
+[ -d "$FOLDS_DIR" ] || { echo "Error: Folds directory not found: $FOLDS_DIR" >&2; exit 1; }
+for fold in {0..4}; do
+    [ -f "$FOLDS_DIR/fold_${fold}.json" ] || {
+        echo "Error: Fold definition not found: $FOLDS_DIR/fold_${fold}.json" >&2
+        exit 1
+    }
+done
+for program in macs2 bedtools intersectBed chrombpnet sort; do
+    command -v "$program" >/dev/null 2>&1 || { echo "Error: $program not found" >&2; exit 1; }
+done
+if [ -z "$BIAS_FRAGMENTS" ]; then
+    for program in bgzip tabix zcat; do
+        command -v "$program" >/dev/null 2>&1 || { echo "Error: $program not found" >&2; exit 1; }
+    done
+elif [ ! -f "$BIAS_FRAGMENTS" ]; then
+    echo "Error: Bias fragments file not found: $BIAS_FRAGMENTS" >&2
+    exit 1
+fi
+
+input_rows=0
+input_errors=0
+while read -r cluster frag_file; do
+    [[ -z "$cluster" || "$cluster" =~ ^# ]] && continue
+    input_rows=$((input_rows + 1))
+    if [[ ! "$cluster" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+        echo "Error: Invalid cluster name '$cluster'; use letters, digits, dot, underscore, or hyphen" >&2
+        input_errors=$((input_errors + 1))
+    fi
+    if [ ! -f "$frag_file" ]; then
+        echo "Error: Fragment file not found for $cluster: $frag_file" >&2
+        input_errors=$((input_errors + 1))
+    fi
+done < "$INPUT_FILE"
+[ "$input_rows" -gt 0 ] || { echo "Error: Input list has no data rows" >&2; exit 1; }
+[ "$input_errors" -eq 0 ] || exit 1
 
 # ================= GPU Detection & Management =================
 echo "================================================"
@@ -125,17 +168,15 @@ export TMP="${OUT_DIR}/tmp"
 # ================= Step 1: MACS2 Callpeak =================
 echo ">>> Step 1: Running MACS2 Callpeak (CPU Mode)"
 
+peak_pids=()
+peak_clusters=()
+
 while read -r cluster frag_file || [[ -n "$cluster" ]]; do
     [[ -z "$cluster" || "$cluster" =~ ^# ]] && continue
     
     echo "  > Calling peaks for ${cluster}..."
     
-    if [ ! -f "$frag_file" ]; then
-        echo "    [Error] Fragment file not found: $frag_file"
-        continue
-    fi
-
-    if [ -f "${MACS2_DIR}/${cluster}_peaks.narrowPeak" ]; then
+    if [ -s "${MACS2_DIR}/${cluster}_peaks.narrowPeak" ]; then
         echo "    [Info] Output exists, skipping MACS2."
         continue
     fi
@@ -151,10 +192,25 @@ while read -r cluster frag_file || [[ -n "$cluster" ]]; do
         --nomodel \
         --outdir "$MACS2_DIR" \
         -n "${cluster}" > "${MACS2_DIR}/${cluster}.macs2.log" 2>&1 &
-        
+    peak_pids+=("$!")
+    peak_clusters+=("$cluster")
 done < "$INPUT_FILE"
 
-wait # Wait for all background MACS2 jobs
+peak_failures=0
+for index in "${!peak_pids[@]}"; do
+    if ! wait "${peak_pids[index]}"; then
+        echo "Error: MACS2 failed for ${peak_clusters[index]}; see ${MACS2_DIR}/${peak_clusters[index]}.macs2.log" >&2
+        peak_failures=$((peak_failures + 1))
+    fi
+done
+[ "$peak_failures" -eq 0 ] || exit 1
+while read -r cluster frag_file; do
+    [[ -z "$cluster" || "$cluster" =~ ^# ]] && continue
+    [ -s "${MACS2_DIR}/${cluster}_peaks.narrowPeak" ] || {
+        echo "Error: MACS2 produced no usable peak file for $cluster" >&2
+        exit 1
+    }
+done < "$INPUT_FILE"
 echo "Step 1 Done."
 
 # ================= Step 2: Preparing Non-Peaks =================
@@ -164,17 +220,29 @@ echo ">>> Step 2: Preparing Non-Peaks (Negatives)"
 bedtools slop -i "$BLACKLIST" -g "$CHROM_SIZES" -b 1057 > "${TMP_DIR}/blacklist_slop.bed"
 
 # 2.2 Merge Peaks (Advanced Strategy)
-if [ -f "${MACS2_DIR}/union_final.narrowPeak" ] && [ -f "${MACS2_DIR}/all_peaks.narrowPeak" ]; then
+if [ -s "${MACS2_DIR}/union_final.narrowPeak" ] && [ -s "${MACS2_DIR}/all_peaks.narrowPeak" ]; then
     echo "  > [Info] Union peaks already exist (${MACS2_DIR}/union_final.narrowPeak). Skipping merge and downsample."
 else
     echo "  > Merging all peaks..."
-    count_peaks=$(ls "${MACS2_DIR}"/*_peaks.narrowPeak 2>/dev/null | wc -l)
+    shopt -s nullglob
+    discovered_peak_files=("${MACS2_DIR}"/*_peaks.narrowPeak)
+    shopt -u nullglob
+    peak_files=()
+    for peak_file in "${discovered_peak_files[@]}"; do
+        [ "${peak_file##*/}" = all_peaks.narrowPeak ] || peak_files+=("$peak_file")
+    done
+    count_peaks=${#peak_files[@]}
     if [ "$count_peaks" -eq 0 ]; then
         echo "Error: No peak files found in ${MACS2_DIR}. Step 1 might have failed."
         exit 1
     fi
 
-    cat "${MACS2_DIR}"/*_peaks.narrowPeak | grep "^chr" | awk '($8+0 > 2) && ($7+0 > 2)' | sort -k1,1 -k2,2n > "${TMP_DIR}/all_peaks_sorted.narrowPeak"
+    awk 'substr($1,1,3)=="chr" && ($8+0 > 2) && ($7+0 > 2)' "${peak_files[@]}" |
+        sort -k1,1 -k2,2n > "${TMP_DIR}/all_peaks_sorted.narrowPeak"
+    [ -s "${TMP_DIR}/all_peaks_sorted.narrowPeak" ] || {
+        echo "Error: No peaks passed the fold-change and p-value filters" >&2
+        exit 1
+    }
     cp "${TMP_DIR}/all_peaks_sorted.narrowPeak" "${MACS2_DIR}/all_peaks.narrowPeak"
 
     if [ "$ENABLE_DOWNSAMPLE" = true ]; then
@@ -192,7 +260,9 @@ else
             rm -f "${TMP_DIR}"/*.scored_peaks
             rm -f "${TMP_DIR}/all_knee_peaks.narrowPeak"
 
-            for peak_file in "${MACS2_DIR}"/*_peaks.narrowPeak; do
+            # Use only per-cluster peak files captured before all_peaks.narrowPeak
+            # is created; including that union again double-counts every peak.
+            for peak_file in "${peak_files[@]}"; do
                 bname=$(basename "$peak_file")
                 awk '($8+0 > 2) && ($7+0 > 2)' "$peak_file" > "${TMP_DIR}/$bname.filtered"
                 N=$(wc -l < "${TMP_DIR}/$bname.filtered")
@@ -287,7 +357,7 @@ else
     fi
 fi
 
-if [ ! -f "${MACS2_DIR}/union_filter_negatives.bed" ]; then
+if [ ! -s "${MACS2_DIR}/union_filter_negatives.bed" ]; then
     echo "  > Running chrombpnet prep nonpeaks..."
     chrombpnet prep nonpeaks \
         -g "$GENOME_FA" \
@@ -296,6 +366,10 @@ if [ ! -f "${MACS2_DIR}/union_filter_negatives.bed" ]; then
         -o "${MACS2_DIR}/union_filter" \
         -fl "$FOLDS_JSON" \
         -br "$BLACKLIST" 
+    [ -s "${MACS2_DIR}/union_filter_negatives.bed" ] || {
+        echo "Error: chrombpnet prep nonpeaks did not create union_filter_negatives.bed" >&2
+        exit 1
+    }
 else
     echo "  > [Info] Nonpeaks already prepared (${MACS2_DIR}/union_filter_negatives.bed). Skipping."
 fi
@@ -307,10 +381,10 @@ echo ">>> Step 3: Training Bias Model (Dynamic GPU Allocation)"
 if [[ -z "$BIAS_FRAGMENTS" ]]; then
     echo "  [Info] No bias fragments file provided (-b). Automatically merging from input list..."
     MERGED_FRAG="${TMP_DIR}/merged_all_fragments.tsv.gz"
-    awk '{print $2}' "$INPUT_FILE" > "${TMP_DIR}/frag_list.txt"
+    awk 'NF >= 2 && $1 !~ /^#/ {print $2}' "$INPUT_FILE" > "${TMP_DIR}/frag_list.txt"
     
     echo "  > Merging, Sorting, and Compressing fragments (This may take a while)..."
-    cat "${TMP_DIR}/frag_list.txt" | xargs zcat | \
+    xargs zcat < "${TMP_DIR}/frag_list.txt" | \
     sort -T "$TMP_DIR" -k1,1V -k2,2n | \
     bgzip > "$MERGED_FRAG"
     
@@ -327,9 +401,9 @@ if [ ! -f "$BIAS_FRAGMENTS" ]; then
 fi
 
 BIAS_MODEL_PATH=""
-if [ -f "${BIAS_DIR}/global/models/bias.h5" ]; then
+if [ -s "${BIAS_DIR}/global/models/bias.h5" ]; then
     BIAS_MODEL_PATH="${BIAS_DIR}/global/models/bias.h5"
-elif [ -f "${BIAS_DIR}/global_bias_models_bias.h5" ]; then
+elif [ -s "${BIAS_DIR}/global_bias_models_bias.h5" ]; then
     BIAS_MODEL_PATH="${BIAS_DIR}/global_bias_models_bias.h5"
 fi
 
@@ -359,8 +433,10 @@ if [ -z "$BIAS_MODEL_PATH" ]; then
         -o "$BIAS_DIR/global" \
         --tmpdir "$TMP_DIR"
     
-    if [ -f "${BIAS_DIR}/global/models/bias.h5" ]; then
+    if [ -s "${BIAS_DIR}/global/models/bias.h5" ]; then
         BIAS_MODEL_PATH="${BIAS_DIR}/global/models/bias.h5"
+    elif [ -s "${BIAS_DIR}/global_bias_models_bias.h5" ]; then
+        BIAS_MODEL_PATH="${BIAS_DIR}/global_bias_models_bias.h5"
     else
         echo "Error: Bias model training failed."
         exit 1
@@ -375,6 +451,7 @@ echo "Step 3 Done. Using Bias Model: $BIAS_MODEL_PATH"
 echo ">>> Step 4: Training Cluster Models (Parallel on $NUM_GPUS GPUs)"
 
 declare -A gpu_pids
+model_failure_markers=()
 for gpu in "${ALL_GPUS[@]}"; do
     gpu_pids[$gpu]=""
 done
@@ -390,10 +467,13 @@ while read -r cluster frag_file; do
         current_tmp_dir="${TMP_DIR}/${cluster}_fold${fold}"
         mkdir -p "$current_out_dir" "$current_tmp_dir"
         
-        if [ -f "${current_out_dir}/models/chrombpnet_nobias.h5" ]; then
+        if [ -s "${current_out_dir}/models/chrombpnet_nobias.h5" ]; then
             echo "    Fold ${fold} for ${cluster} already finished. Skipping."
             continue
         fi
+        failure_marker="${current_out_dir}/.training_failed"
+        rm -f "$failure_marker"
+        model_failure_markers+=("$failure_marker")
         
         assigned_gpu=""
         while [ -z "$assigned_gpu" ]; do
@@ -415,20 +495,31 @@ while read -r cluster frag_file; do
         echo "  > Assigned [${cluster} - Fold ${fold}] to currently available GPU ${assigned_gpu}"
         
         (
-            CUDA_VISIBLE_DEVICES=$assigned_gpu chrombpnet pipeline \
-                -ifrag "$frag_file" \
-                -d "ATAC" \
-                -g "$GENOME_FA" \
-                -c "$CHROM_SIZES" \
-                -p "$peak_file" \
-                -n "${MACS2_DIR}/union_filter_negatives.bed" \
-                -fl "${FOLDS_DIR}/fold_${fold}.json" \
-                -b "$BIAS_MODEL_PATH" \
-                -o "$current_out_dir" \
-                --tmpdir "$current_tmp_dir" \
-                > "${current_out_dir}/train.log" 2>&1
-                
-            echo "    [Done] ${cluster} - Fold ${fold} finished on GPU ${assigned_gpu}"
+            if CUDA_VISIBLE_DEVICES="$assigned_gpu" chrombpnet pipeline \
+                    -ifrag "$frag_file" \
+                    -d "ATAC" \
+                    -g "$GENOME_FA" \
+                    -c "$CHROM_SIZES" \
+                    -p "$peak_file" \
+                    -n "${MACS2_DIR}/union_filter_negatives.bed" \
+                    -fl "${FOLDS_DIR}/fold_${fold}.json" \
+                    -b "$BIAS_MODEL_PATH" \
+                    -o "$current_out_dir" \
+                    --tmpdir "$current_tmp_dir" \
+                    > "${current_out_dir}/train.log" 2>&1; then
+                if [ -s "${current_out_dir}/models/chrombpnet_nobias.h5" ]; then
+                    echo "    [Done] ${cluster} - Fold ${fold} finished on GPU ${assigned_gpu}"
+                else
+                    printf '3\n' > "$failure_marker"
+                    echo "    [Failed] ${cluster} - Fold ${fold} returned success but its model is missing" >&2
+                    exit 3
+                fi
+            else
+                status=$?
+                printf '%s\n' "$status" > "$failure_marker"
+                echo "    [Failed] ${cluster} - Fold ${fold} failed on GPU ${assigned_gpu}; see ${current_out_dir}/train.log" >&2
+                exit "$status"
+            fi
         ) &
         
         gpu_pids[$assigned_gpu]=$!
@@ -437,7 +528,18 @@ while read -r cluster frag_file; do
 done < "$INPUT_FILE"
 
 echo "  > All folds queued. Waiting for remaining background jobs to finish..."
-wait
+wait || true
+
+model_failures=0
+for failure_marker in "${model_failure_markers[@]}"; do
+    if [ -f "$failure_marker" ]; then
+        model_failures=$((model_failures + 1))
+    fi
+done
+if [ "$model_failures" -gt 0 ]; then
+    echo "Error: $model_failures cluster model training job(s) failed." >&2
+    exit 1
+fi
 
 echo "=================================================="
 echo "All Pipeline Steps Finished Successfully!"

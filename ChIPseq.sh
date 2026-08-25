@@ -9,17 +9,14 @@ trap 'rc=$?; echo "ChIPseq.sh FAILED at line $LINENO (exit $rc)" >&2; exit $rc' 
 # check dependences
 # multi-core support requires cutadapt installed and run by python3
 # always needed, whichever aligner is picked
-requires=("cutadapt" "python3" "samtools" "bedtools" "bamCoverage")
-for i in ${requires[@]};do
-	which $i &>/dev/null || { echo $i not found; exit 1; }
-done
+requires=("cutadapt" "python3" "samtools" "bedtools" "bamToBed" "bamCoverage")
 # checked later, only for the path the options actually select
 requires_bwa=("bwa")
 requires_bowtie2=("bowtie2")
 requires_chromap=("chromap" "genomeCoverageBed" "bedSort" "bedGraphToBigWig")
 check_requires(){
 	for i in "$@";do
-		which $i &>/dev/null || { echo $i not found; exit 1; }
+		command -v "$i" &>/dev/null || { echo "$i not found" >&2; exit 1; }
 	done
 }
 
@@ -152,6 +149,21 @@ QC_mapping(){
 	fi
 }
 
+filter_non_mito_bam(){
+	local input_bam=$1 output_bam=$2
+	shift 2
+	local -a contigs
+	mapfile -t contigs < <(
+		samtools idxstats "$input_bam" |
+			awk '$1 != "*" && $1 != "chrM" && $1 != "MT" && $1 != "M" {print $1}'
+	)
+	[ "${#contigs[@]}" -gt 0 ] || {
+		echo "ERROR: no non-mitochondrial contigs found in $input_bam" >&2
+		return 1
+	}
+	samtools view -@ "$threads" "$@" -b -o "$output_bam" "$input_bam" "${contigs[@]}"
+}
+
 # SAM2BAM and filtering to BED
 sam_bam_bed(){
 	# sam2bam+sort
@@ -162,18 +174,17 @@ sam_bam_bed(){
 		# samtools rmdup module for SE duplicates removal
 		samtools rmdup -s ${1}_srt.bam ${1}_rm.bam
 		echo 'flagstat after rmdup:' >> ./logs/${1}_align.log
-		samtools index -@ $threads ${1}_srt.bam
 		samtools flagstat -@ $threads ${1}_rm.bam >> ./logs/${1}_align.log
 		# filter out unmapped/failedQC/secondary/duplicates alignments
 		samtools index -@ $threads ${1}_rm.bam
-		samtools view -@ $threads -q $mapq -F 1796 -b -o ${1}_filtered.bam ${1}_rm.bam
+		filter_non_mito_bam "${1}_rm.bam" "${1}_filtered.bam" -q "$mapq" -F 1796
 		echo >> ./logs/${1}_align.log
 		echo 'flagstat after filter:' >> ./logs/${1}_align.log
 		samtools flagstat -@ $threads ${1}_filtered.bam >> ./logs/${1}_align.log
 		samtools index -@ $threads ${1}_filtered.bam
 		bamToBed -i ${1}_filtered.bam > ${1}_se.bed
 		# clean
-		rm ${1}_rm.bam ${1}_rm.bam.bai ${1}_srt.bam ${1}_srt.bam.bai
+		rm ${1}_rm.bam ${1}_rm.bam.bai ${1}_srt.bam
 	# paired-end CMD
 	else
 		# download picard.jar for PE duplicates removal
@@ -190,7 +201,8 @@ sam_bam_bed(){
 		echo 'flagstat after mkdup:' >> ./logs/${1}_align.log
 		samtools flagstat -@ $threads ${1}_mkdup.bam >> ./logs/${1}_align.log
 		# filter our unmapped/failedQC/unpaired/duplicates/secondary alignments
-		samtools view -@ $threads -q $mapq -f 2 -F 1804 -b -o ${1}_filtered.bam ${1}_mkdup.bam
+		samtools index -@ $threads ${1}_mkdup.bam
+		filter_non_mito_bam "${1}_mkdup.bam" "${1}_filtered.bam" -q "$mapq" -f 2 -F 1804
 		samtools index -@ $threads ${1}_filtered.bam
 		echo >> ./logs/${1}_align.log
 		echo 'flagstat after filter:' >> ./logs/${1}_align.log
@@ -216,10 +228,10 @@ chromap_total(){
 	echo 'chromap mapping summary:' > ./logs/${1}_align.log
 	if [ $2 = 'se' ];then
 		chromap --preset chip -r $chromapref -x $chromapindex -t $threads -1 $3 -o ${1}_se.bed 2>> ./logs/${1}_align.log
-		awk 'substr($1,1,3)=="chr"' ${1}_se.bed > ${1}_pri.bed
+		awk 'substr($1,1,3)=="chr" && $1!="chrM"' ${1}_se.bed > ${1}_pri.bed
 	else
 		chromap --preset chip -r $chromapref -x $chromapindex -t $threads -1 $3 -2 $4 -o ${1}_pe.bed 2>> ./logs/${1}_align.log
-		awk 'substr($1,1,3)=="chr"' ${1}_pe.bed > ${1}_pri.bed
+		awk 'substr($1,1,3)=="chr" && $1!="chrM"' ${1}_pe.bed > ${1}_pri.bed
 		# `head` closing the pipe early makes gunzip exit 141 (SIGPIPE), which
 		# pipefail would turn into a spurious failure -- disable it just here
 		set +o pipefail
@@ -227,7 +239,9 @@ chromap_total(){
 		set -o pipefail
 		awk -v l=$len -v OFS="\t" '{print $1,$2,$2+l,$4,$5,$6"\n"$1,$3-l,$3,$4,$5,$6}'  ${1}_pri.bed > ${1}_se.bed
 	fi
-	factor=$(wc -l ${1}_pri.bed|awk '{print 1000000/$1}')
+	read_count=$(wc -l < "${1}_pri.bed")
+	[ "$read_count" -gt 0 ] || { echo "ERROR: chromap produced no primary non-mitochondrial reads" >&2; return 1; }
+	factor=$(awk -v count="$read_count" 'BEGIN {print 1000000/count}')
 	genomeCoverageBed -scale $factor -i ${1}_pri.bed -g $chromsize -bg > ${1}.bdg
 	bedSort ${1}.bdg ${1}.bdg1
 	bedGraphToBigWig ${1}.bdg1 $chromsize ${1}.bw
@@ -336,15 +350,24 @@ if [ $aln = 'chromap' ];then
 	[ -e "$chromapref" ] || { echo "ERROR: genome reference not found: $chromapref" >&2; help 1; }
 	[ -e "$chromsize" ] || { echo "ERROR: chrom.sizes not found: $chromsize" >&2; help 1; }
 elif [ $alg = 'bowtie2' ];then
+	check_requires "${requires[@]}"
 	check_requires "${requires_bowtie2[@]}"
 	[ -n "$bw2index" ] || { echo "ERROR: -R/-T needs -g <build> or -b <bowtie2 index>" >&2; help 1; }
 	# large indexes use the .bt2l suffix
 	[ -e "${bw2index}.1.bt2" ] || [ -e "${bw2index}.1.bt2l" ] || { echo "ERROR: bowtie2 index not found: ${bw2index}.1.bt2[l]" >&2; help 1; }
 else
+	check_requires "${requires[@]}"
 	check_requires "${requires_bwa[@]}"
 	[ -n "$bwaindex" ] || { echo "ERROR: needs -g <build> or -x <BWA index>" >&2; help 1; }
 	[ -e "${bwaindex}.bwt" ] || { echo "ERROR: BWA index not found: ${bwaindex}.bwt" >&2; help 1; }
 fi
+if [ "$aln" != 'chromap' ] && [ "$mod" = 'pe' ]; then
+	check_requires java
+	[ -e "$picard_path" ] || check_requires wget
+fi
+case $threads in
+	''|*[!0-9]*|0) echo "ERROR: -t needs a positive integer, got: $threads" >&2; help 1;;
+esac
 case $mapq in
 	''|*[!0-9]*) echo "ERROR: -q needs a non-negative integer, got: $mapq" >&2; help 1;;
 esac
@@ -385,7 +408,7 @@ main(){
 	fi
 }
 
-main $1 $2
+main "$1" "${2:-}"
 
 echo "Run succeed"
 

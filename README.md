@@ -9,7 +9,6 @@ This repository has the following combined shell/awk/python/R scripts which can 
  * [RNAseq.sh](https://github.com/zhaoshuoxp/Pipelines-Wrappers#rnaseqsh): bulk RNAseq pipeline, from fastq to differentially expressed genes.
  * [chrombpnet.sh](https://github.com/zhaoshuoxp/Pipelines-Wrappers#chrombpnetsh): run chrombpnet workflow, from fragment files to nobias models.
  * [LDlookup.sh](https://github.com/zhaoshuoxp/Pipelines-Wrappers#ldlookupsh): find Linkage Disequilibrium (LD) proxy SNPs for specific populations.
- * [adapt_trim.sh](https://github.com/zhaoshuoxp/Pipelines-Wrappers#adapt_trimsh): adapter trimming function, seperated from the above pipelines.
  * [cisVar.sh](https://github.com/zhaoshuoxp/Pipelines-Wrappers#cisvarsh): pipeline wrapper of [cisVar](https://github.com/TheFraserLab/cisVar).
  * [TPS_assemble.sh](https://github.com/zhaoshuoxp/Pipelines-Wrappers#tps_assemblesh): *de novo* transcript assembly, from fastq to GTF.
  * [PLAR.sh](https://github.com/zhaoshuoxp/Pipelines-Wrappers#plarsh): *de novo* [PLAR](http://www.weizmann.ac.il/Biological_Regulation/IgorUlitsky/PLAR) lncRNA discovery pipeline wrapper.
@@ -562,46 +561,6 @@ It contains the following columns:
 
 -----
 
-## adapt_trim.sh
-
-This script is separated from ChIPseq.sh, it trims adapter sequences from fastq files with cutadapt@python3.
-
-#### Input
-* Paired-end fastq files or single-end with -s, i.e. test_R1.fastq.gz test_R2.fastq.gz
-
-#### Options
-
-help message can be shown by `adapt_trim.sh -h`
-
-```
-Usage: adapt_trim.sh <options> <reads1>|..<reads2
-    Options:
-    	-p Prefix of output
-      -t Threads (1 default)
-      -s Single-end mod (Paired-end default)
-      -n Nextera adapters (Truseq default)
-      -h Print this help message
-```
-
-#### Example
-
-```
-wget https://raw.githubusercontent.com/zhaoshuoxp/Pipelines-Wrappers/master/adapt_trim.sh
-chmod 755 adapt_trim.sh 
-./adapt_trim.sh -p test -t 24 test_R1.fastq.gz test_R2.fastq.gz
-```
-
-> NOTE:
-multi-threads support only works with python3>=3.4, multiprocessing>=0.70, cutadapt>=1.15 and pigz
-
-#### Output
-All results will be store in current (./) directory.
-
-* {prefix}_R1/2_trimmed.gz: adapter trimmed fastq files.
-
-  
-
-------
 ## TPS_assemble.sh
 
 This script QC fastq files and aligns reads to hg19/GRCh37(depends on the index and GTF provided) using HISAT2. *De novo* transcripts assembly will be performed by stingtie.

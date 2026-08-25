@@ -6,12 +6,14 @@ set -Eeo pipefail
 trap 'rc=$?; echo "ATACseq.sh FAILED at line $LINENO (exit $rc)" >&2; exit $rc' ERR
 # NOTE: no `set -u` -- SE mode legitimately leaves read2 unset.
 
-# check dependences
-# multi-core support requires cutadapt installed and run by python3
-requires=("cutadapt" "python3" "bowtie2" "fastqc" "samtools" "macs2" "bedtools" "bamCoverage" "chromap" "genomeCoverageBed" "bedSort" "bedGraphToBigWig")
-for i in ${requires[@]};do
-	which $i &>/dev/null || { echo $i not found; exit 1; }
-done
+# Dependencies are checked after option parsing, so `-h` works in a bare
+# environment and chromap runs do not require the unrelated Bowtie2 toolchain.
+check_requires(){
+	local program
+	for program in "$@"; do
+		command -v "$program" &>/dev/null || { echo "$program not found" >&2; exit 1; }
+	done
+}
 
 #### DEFAULT CONFIGURATION ###
 # default Paired-end mod
@@ -97,6 +99,36 @@ QC_mapping(){
 	fi
 }
 
+filter_non_mito_bam(){
+	local input_bam=$1 output_bam=$2
+	shift 2
+	local -a contigs
+	mapfile -t contigs < <(
+		samtools idxstats "$input_bam" |
+			awk '$1 != "*" && $1 != "chrM" && $1 != "MT" && $1 != "M" {print $1}'
+	)
+	[ "${#contigs[@]}" -gt 0 ] || {
+		echo "ERROR: no non-mitochondrial contigs found in $input_bam" >&2
+		return 1
+	}
+	samtools view -@ "$threads" "$@" -b -o "$output_bam" "$input_bam" "${contigs[@]}"
+}
+
+report_mito_fraction(){
+	local input_bam=$1 log_prefix=$2 mito mapped fraction
+	read -r mito mapped < <(
+		samtools idxstats "$input_bam" |
+			awk '$1 == "chrM" || $1 == "MT" || $1 == "M" {mito += $3} {mapped += $3} END {print mito+0, mapped+0}'
+	)
+	if [ "$mapped" -gt 0 ]; then
+		fraction=$(awk -v mito="$mito" -v mapped="$mapped" 'BEGIN {print mito * 100 / mapped}')
+	else
+		fraction=0
+	fi
+	echo "chrM reads = ${mito},${fraction}%"
+	echo "chrM reads = ${mito},${fraction}%" >> "./logs/${log_prefix}_align.log"
+}
+
 # SAM2BAM and filtering to BED
 sam_bam_bed(){
 	# sam2bam+sort
@@ -110,16 +142,9 @@ sam_bam_bed(){
 		samtools flagstat -@ $threads ${1}_rm.bam >> ./logs/${1}_align.log
 		# remove chrM alignments
 		samtools index -@ $threads ${1}_rm.bam 
-		samtools idxstats ${1}_rm.bam | cut -f 1 |grep -v M | xargs samtools view -b -@ $threads -o ${1}_chrM.bam ${1}_rm.bam
-		# filter out unmapped/failedQC/secondary/duplicates alignments
-		# idxstats column 3 is mapped reads; column 2 is the chromosome LENGTH.
-		# This used to read $2, so the SE chrM fraction was computed from
-		# sequence lengths and was meaningless.
-		Mreads=$(samtools idxstats ${1}_rm.bam|grep ^chrM|awk '{print $3}')
-		fra=$(samtools idxstats ${1}_rm.bam|awk '{sum+=$3}END{print "'"$Mreads"'"*100/sum}')
-		echo  "chrM reads = "$Mreads","$fra"%"
-		echo  "chrM reads = "$Mreads","$fra"%" >> ./logs/${1}_align.log
-		samtools view -@ $threads -F 1796 -b -o ${1}_filtered.bam ${1}_chrM.bam
+		report_mito_fraction "${1}_rm.bam" "$1"
+		# filter out mitochondrial/unmapped/failedQC/secondary/duplicate alignments
+		filter_non_mito_bam "${1}_rm.bam" "${1}_filtered.bam" -F 1796
 		samtools index -@ $threads ${1}_filtered.bam
 		bamToBed -i ${1}_filtered.bam > ${1}_se.bed
 		echo >> ./logs/${1}_align.log
@@ -144,13 +169,9 @@ sam_bam_bed(){
 		samtools flagstat -@ $threads ${1}_mkdup.bam >> ./logs/${1}_align.log
 		# remove chrM alignments
 		samtools index -@ $threads ${1}_mkdup.bam 
-		samtools idxstats ${1}_mkdup.bam | cut -f 1 |grep -v M | xargs samtools view -b -@ $threads -o ${1}_chrM.bam ${1}_mkdup.bam
-		Mreads=$(samtools idxstats ${1}_mkdup.bam|grep ^chrM|awk '{print $3}')
-		fra=$(samtools idxstats ${1}_mkdup.bam|awk '{sum+=$3}END{print "'"$Mreads"'"*100/sum}')
-		echo  "chrM reads = "$Mreads","$fra"%"
-		echo  "chrM reads = "$Mreads","$fra"%" >>  ./logs/${1}_align.log
+		report_mito_fraction "${1}_mkdup.bam" "$1"
 		# filter our unmapped/failedQC/unpaired/duplicates/secondary alignments
-		samtools view -@ $threads -f 2 -F 1804 -b -o ${1}_filtered.bam ${1}_chrM.bam
+		filter_non_mito_bam "${1}_mkdup.bam" "${1}_filtered.bam" -f 2 -F 1804
 		samtools index -@ $threads ${1}_filtered.bam
 		echo >> ./logs/${1}_align.log
 		echo 'flagstat after filter:' >> ./logs/${1}_align.log
@@ -163,7 +184,7 @@ sam_bam_bed(){
 		# clean
 		rm ${1}_srt.bam ${1}.bam2 #picard.jar 
 	fi
-	rm ${1}.bam ${1}.sam ${1}_chrM.bam 
+	rm ${1}.bam ${1}.sam
 	# convert filtered BAM to CPM normalized bigWig with deeptools
 	bamCoverage --binSize 10 -p $threads --normalizeUsing CPM -b ${1}_filtered.bam -o ${1}.bw
 }
@@ -203,10 +224,10 @@ chromap_total(){
 	echo 'chromap mapping summary:' > ./logs/${1}_align.log
 	if [ $2 = 'se' ];then
 		chromap --preset atac -r $chromapref -x $chromapindex -t $threads -1 $3 -o ${1}_se.bed 2>> ./logs/${1}_align.log
-		awk 'substr($1,1,3)=="chr"' ${1}_se.bed > ${1}_pri.bed
+		awk 'substr($1,1,3)=="chr" && $1!="chrM"' ${1}_se.bed > ${1}_pri.bed
 	else
 		chromap --preset atac -r $chromapref -x $chromapindex -t $threads -1 $3 -2 $4 -o ${1}_pe.bed 2>> ./logs/${1}_align.log
-		awk 'substr($1,1,3)=="chr"' ${1}_pe.bed > ${1}_pri.bed
+		awk 'substr($1,1,3)=="chr" && $1!="chrM"' ${1}_pe.bed > ${1}_pri.bed
 		# `head` closing the pipe early makes gunzip exit 141 (SIGPIPE), which
 		# pipefail would turn into a spurious failure -- disable it just here
 		set +o pipefail
@@ -214,7 +235,9 @@ chromap_total(){
 		set -o pipefail
 		awk -v l=$len -v OFS="\t" '{print $1,$2,$2+l,$4,$5,$6"\n"$1,$3-l,$3,$4,$5,$6}'  ${1}_pri.bed > ${1}_se.bed
 	fi
-	factor=$(wc -l ${1}_pri.bed|awk '{print 1000000/$1}')
+	read_count=$(wc -l < "${1}_pri.bed")
+	[ "$read_count" -gt 0 ] || { echo "ERROR: chromap produced no primary non-mitochondrial reads" >&2; return 1; }
+	factor=$(awk -v count="$read_count" 'BEGIN {print 1000000/count}')
 	genomeCoverageBed -scale $factor -i ${1}_pri.bed -g $chromsize -bg > ${1}.bdg
 	bedSort ${1}.bdg ${1}.bdg1
 	bedGraphToBigWig ${1}.bdg1 $chromsize ${1}.bw
@@ -255,27 +278,26 @@ do
 			chromapindex=$chromapindex_hg19
 			chromapref=$chromapref_hg19
 			chromsize=$chromszize_hg19
-			get_blacklist $bklt_url_hg19
+			default_bklt_url=$bklt_url_hg19
 			sp='hs'
 		   elif [ $OPTARG = "hg38" ]; then
 			bw2index=$bw2index_hg38
 			chromapindex=$chromapindex_hg38
 			chromapref=$chromapref_hg38
 			chromsize=$chromszize_hg38
-			get_blacklist $bklt_url_hg38
+			default_bklt_url=$bklt_url_hg38
 			sp='hs'
 		   elif [ $OPTARG = "mm10" ]; then
 			bw2index=$bw2index_mm10
 			chromapindex=$chromapindex_mm10
 			chromapref=$chromapref_mm10
 			chromsize=$chromszize_mm10
-			get_blacklist $bklt_url_mm10
+			default_bklt_url=$bklt_url_mm10
 			sp='mm'
 		   else
 			echo "Only support hg38, hg19 or mm10, or pass your custom genome build"
 			exit 1
-		   fi
-		   blkt_file=$(readlink -f bklt);;
+		   fi;;
 		# Bowtie2 index PATH
 		x) bw2index=$OPTARG;;
 		b) blkt_file=$OPTARG;;
@@ -294,14 +316,56 @@ do
 done
 
 # shift ARGs to reads
-shift $(($OPTIND - 1))
+shift $((OPTIND - 1))
+
+# Resolve the build's default only after all flags have been parsed. This makes
+# `-b custom.bed -g hg38` and `-g hg38 -b custom.bed` equivalent and keeps
+# `-h` side-effect free.
+if [ -z "${blkt_file:-}" ] && [ -n "${default_bklt_url:-}" ]; then
+	get_blacklist "$default_bklt_url"
+	blkt_file=$(readlink -f bklt)
+fi
+
+case "$threads" in
+	''|*[!0-9]*|0) echo "ERROR: -t needs a positive integer, got: $threads" >&2; help 1 ;;
+esac
+[ -n "${1:-}" ] || { echo "ERROR: no FASTQ file given" >&2; help 1; }
+[ -f "$1" ] || { echo "ERROR: FASTQ not found: $1" >&2; help 1; }
+if [ "$mod" = 'pe' ]; then
+	[ -n "${2:-}" ] || { echo "ERROR: paired-end mode needs two FASTQ files (use -s for single-end)" >&2; help 1; }
+	[ -f "$2" ] || { echo "ERROR: FASTQ not found: $2" >&2; help 1; }
+fi
+[ -n "${sp:-}" ] || { echo "ERROR: select -g <build> or provide -m <MACS2 genome size>" >&2; help 1; }
+[ -n "${blkt_file:-}" ] || { echo "ERROR: select -g <build> or provide -b <blacklist>" >&2; help 1; }
+[ -f "$blkt_file" ] || { echo "ERROR: blacklist not found: $blkt_file" >&2; help 1; }
+
+if [ "$aln" = 'chromap' ]; then
+	check_requires chromap genomeCoverageBed bedSort bedGraphToBigWig macs2 intersectBed gunzip awk
+	[ -n "${chromapindex:-}" ] || { echo "ERROR: -c needs -g <build> or -i <chromap index>" >&2; help 1; }
+	[ -n "${chromapref:-}" ] || { echo "ERROR: -c needs -g <build> or -r <genome fasta>" >&2; help 1; }
+	[ -n "${chromsize:-}" ] || { echo "ERROR: -c needs -g <build> or -z <chrom.sizes>" >&2; help 1; }
+	[ -e "$chromapindex" ] || { echo "ERROR: chromap index not found: $chromapindex" >&2; help 1; }
+	[ -f "$chromapref" ] || { echo "ERROR: genome reference not found: $chromapref" >&2; help 1; }
+	[ -f "$chromsize" ] || { echo "ERROR: chrom.sizes not found: $chromsize" >&2; help 1; }
+else
+	check_requires cutadapt python3 bowtie2 fastqc samtools macs2 bedtools bamToBed intersectBed bamCoverage
+	[ -n "${bw2index:-}" ] || { echo "ERROR: select -g <build> or provide -x <Bowtie2 index>" >&2; help 1; }
+	[ -f "${bw2index}.1.bt2" ] || [ -f "${bw2index}.1.bt2l" ] || {
+		echo "ERROR: Bowtie2 index not found: ${bw2index}.1.bt2[l]" >&2
+		help 1
+	}
+	if [ "$mod" = 'pe' ]; then
+		check_requires java
+		[ -f "$picard_path" ] || check_requires wget
+	fi
+fi
 # get prefix of output
-if [ -z $prefix ];then
+if [ -z "${prefix:-}" ];then
 	echo "No -p <prefix> given, use file name as prefix"
 	if [ $mod = 'se' ];then
-		prefix=${1%.*}
+		prefix=$(basename "${1%.*}")
 	else
-		prefix=${1%_R1*}
+		prefix=$(basename "${1%_R1*}")
 	fi
 fi
 
@@ -331,7 +395,7 @@ main(){
 
 }
 
-main $1 $2
+main "$1" "${2:-}"
 
 # `set -e` + the ERR trap above abort the run on any failure, so reaching this
 # line genuinely means success. (The old `if [ $? -ne 0 ]` here only ever saw
@@ -342,4 +406,3 @@ echo "Run succeed"
 #          Created by Aone          #
 #     quanyi.zhao@stanford.edu      #
 ################ END ################
-

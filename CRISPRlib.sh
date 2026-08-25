@@ -1,10 +1,6 @@
 #!/bin/bash
 #####################################
-
-requires=("cutadapt" "python3" "bowtie" "bowtie-build" "samtools")
-for i in ${requires[@]};do
-    which $i &>/dev/null || { echo $i not found; exit 1; }
-done
+set -Eeo pipefail
 
 help(){
     cat <<-EOF
@@ -24,7 +20,7 @@ help(){
     -n [int]  Threads (12 default)
     -h        Print this help message
 EOF
-    exit 0
+    exit "${1:-0}"
 }
 
 
@@ -43,24 +39,25 @@ main(){
     local fastq=$1
     
     echo "Running cutadapt..."
-    cutadapt -g $adpt -j $threads -l 20 -m 19 -o ${pre}tr.fq.gz "$fastq" > ${pre}log
+    cutadapt -g "$adpt" -j "$threads" -l 20 -m 19 -o "${pre}tr.fq.gz" "$fastq" > "${pre}log"
     
     echo "Running bowtie alignment..."
-    bowtie -x "${pre}ref_index" -n 0 -p $threads --no-unal -l 20 ${pre}tr.fq.gz -S ${pre}sam 2>&1 | tee -a ${pre}log
+    bowtie -x "${pre}ref_index" -n 0 -p "$threads" --no-unal -l 20 "${pre}tr.fq.gz" -S "${pre}sam" 2>&1 | tee -a "${pre}log"
     
     echo "Processing SAM/BAM files..."
-    samtools view -@ $threads -b -o ${pre}bam ${pre}sam  # 添加了 -b 确保输出 BAM
-    samtools sort -@ $threads -o ${pre}srt.bam ${pre}bam
-    samtools index -@ $threads ${pre}srt.bam
+    samtools view -@ "$threads" -b -o "${pre}bam" "${pre}sam"
+    samtools sort -@ "$threads" -o "${pre}srt.bam" "${pre}bam"
+    samtools index -@ "$threads" "${pre}srt.bam"
     
     echo "Calculating statistics..."
-    samtools idxstats ${pre}srt.bam | awk '$3+0>0' | awk '{print $1"\t"$3}' > ${pre}counts.tsv
+    samtools idxstats "${pre}srt.bam" | awk '$3+0 > 0 {print $1"\t"$3}' > "${pre}counts.tsv"
     
-    awk 'substr($1,1,1)!="@"' ${pre}sam | awk '{print $3"\t"$10}' | sort | uniq -c | awk '{print $2"\t"$3"\t"$1}' > ${pre}table.tsv
+    awk 'substr($1,1,1)!="@" {print $3"\t"$10}' "${pre}sam" |
+        sort | uniq -c | awk '{print $2"\t"$3"\t"$1}' > "${pre}table.tsv"
 }
 
 if [ $# -lt 1 ];then
-    help
+    help 1
 fi
 
 while getopts "s:a:n:p:h" arg
@@ -71,23 +68,25 @@ do
         n) threads=$OPTARG;;
         p) pre=$OPTARG;;
         h) help ;;
-        ?) help
-            exit 1;;
+        ?) help 1;;
     esac
 done
 
-shift $(($OPTIND - 1))
+shift $((OPTIND - 1))
 
-fastq_input=$1
+fastq_input=${1:-}
 if [ -z "$fastq_input" ]; then
     echo "Error: Missing input FastQ file."
-    help
+    help 1
 fi
 
 if [ -z "$sgrna" ] || [ -z "$adpt" ]; then
     echo "Error: Both -s <sgRNA file> and -a <adapter> are required."
     exit 1
 fi
+
+[ -f "$fastq_input" ] || { echo "Error: FastQ file not found: $fastq_input" >&2; exit 1; }
+[ -f "$sgrna" ] || { echo "Error: sgRNA file not found: $sgrna" >&2; exit 1; }
 
 if [ -z "$pre" ];then
     echo "No -p <prefix> given, use file name as prefix"
@@ -99,13 +98,16 @@ if [ -z "$threads" ];then
     threads=12
 fi
 
+case "$threads" in
+    ''|*[!0-9]*|0) echo "Error: -n must be a positive integer: $threads" >&2; exit 1 ;;
+esac
+
+requires=("cutadapt" "python3" "bowtie" "bowtie-build" "samtools")
+for i in "${requires[@]}"; do
+    command -v "$i" &>/dev/null || { echo "$i not found" >&2; exit 1; }
+done
+
 build_index "$sgrna" "$pre"
 
 main "$fastq_input"
-
-if [ $? -ne 0 ]; then
-    echo "Run failed"
-    exit 1
-else
-    echo "Run succeed"
-fi
+echo "Run succeed"
