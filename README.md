@@ -677,63 +677,78 @@ All results will be store in current (./) directory.
 
 ## CRISPRlib.sh
 
-This script automates the preprocessing, alignment, and counting of CRISPR sgRNA reads. It takes a raw sgRNA library list (TSV/CSV) to automatically build a Bowtie1 index on the fly. Then, it uses `cutadapt` to trim the input FASTQ files, extracting the 20nt sgRNA sequences based on a user-provided 5' adapter. Finally, it aligns these trimmed reads to the generated index and summarizes the read counts for each sgRNA.
+This script builds a Bowtie1 index directly from a guide table, extracts guide-length reads, performs exact matching, and reports per-guide abundance and library-distribution statistics.
 
 ### Input
 
-1. **Reads:** A raw or clean FASTQ file (`.fq` or `.fq.gz`) containing the sequencing reads.
-2. **Library:** A comma-separated (CSV) or tab-separated (TSV) file containing your sgRNA library details. The first column must be the sgRNA ID/Name, and the second column must be the sgRNA sequence.
+1. **Reads:** A raw or clean FASTQ file (`.fq`, `.fastq`, or gzipped equivalent).
+2. **Library:** A comma-separated (CSV) or tab-separated (TSV) guide table, with or without a header.
+
+The sequence column is detected automatically. Recognized names include `proposer`, `protospacer`, `guide_sequence`, `guide`, `sgRNA`, `spacer`, `target_sequence`, `sequence`, and common variants. If none of these names is present, the script profiles the column contents and selects the column containing guide-like DNA sequences. The guide ID/name column is also detected when available; otherwise IDs are generated.
+
+Guide sequences must:
+
+- contain only A/C/G/T (`U` is converted to `T`);
+- be 15–30 nt long and share one length within a library;
+- be unique, so that every aligned read can be assigned unambiguously.
 
 #### Usage
 
-You can display the help message by running `CRISPRlib.sh -h`.
-
 ```
-Usage: CRISPRlib.sh <options> <reads_clean.fq.gz>
+Usage: CRISPRlib.sh -s GUIDES.tsv|csv [options] READS.fastq[.gz]
 
 Options:
-  -s [file] sgRNA sequence list (TSV or CSV format: ID <tab/comma> sequence) [Required]
-  -a [str]  Custom adapter sequence [Required]
-  -p [str]  Prefix of output
-  -n [int]  Threads (12 default)
-  -h        Print this help message
+  -s FILE   Guide table in TSV or CSV format (required)
+  -a SEQ    Optional 5' adapter immediately before the guide
+  -p STR    Output prefix
+  -n INT    Threads (default: 12)
+  -h        Show help
 ```
 
 #### Example
 
-First, ensure your sgRNA library is in a simple CSV or TSV format. For example (`sample.csv`):
+For example, `sample.csv` may contain:
 
 ```
-sgZC3H12A_5,GGGCAGCGACCTGAGACCAG
-sgZC3H12A_6,GGAGTGGAAGCGCTTCATCG
+guide_id,proposer,gene
+sgZC3H12A_5,GGGCAGCGACCTGAGACCAG,ZC3H12A
+sgZC3H12A_6,GGAGTGGAAGCGCTTCATCG,ZC3H12A
 ```
-
-*(Note: You no longer need to manually convert this to FASTA or run `bowtie-build` yourself. The script handles this automatically.)*
-
-Now you can run `CRISPRlib.sh` by simply providing your library file, adapter sequence, and FASTQ file:
-
-Bash
 
 ```
 CRISPRlib.sh -n 12 -s sample.csv -a YOURADAPTORSEQUENCE -p test_ lib_R2.fastq.gz
 ```
 
-**Note on Adapters:** The adapter sequence (`-a`) should be the sequence on the 5'-end immediately preceding the sgRNA, which depends on the vector used. Providing 8nt or more is highly recommended for accurate trimming.
+When `-a` is supplied, reads lacking that adapter are discarded and the guide immediately following it is extracted. Without `-a`, the first guide-length bases of each read are used:
+
+```
+CRISPRlib.sh -n 12 -s sample.csv -p test_ lib_R2.fastq.gz
+```
+
+Bowtie1 uses forward-strand, end-to-end matching with `-v 0`; therefore a guide read containing any mismatch is not counted. Reads matching multiple identical references are prevented by requiring unique input guide sequences.
+
+Required commands: `python3`, `cutadapt`, Bowtie1 (`bowtie` and `bowtie-build`), and `samtools`.
 
 #### Output
 
 All results will be stored in the current (`./`) directory.
 
-- **`{prefix}ref.fa`**: The intermediate FASTA file automatically generated from your TSV/CSV.
+- **`{prefix}guides.normalized.tsv`**: Detected IDs and normalized guide sequences, preserving input order.
+- **`{prefix}library_info.tsv`**: Detected delimiter, header status, columns, guide count, and guide length.
+- **`{prefix}ref.fa`**: FASTA generated from the normalized guide table.
 - **`{prefix}ref_index.\*`**: The Bowtie1 index files built from the FASTA.
-- **`{prefix}tr.fq.gz`**: Trimmed FASTQ containing only the extracted sgRNA sequences (20bp).
+- **`{prefix}tr.fq.gz`**: Extracted guide-length FASTQ reads.
 - **`{prefix}sam`**: Raw Bowtie1 alignment output.
 - **`{prefix}bam`**: Bowtie1 alignment in BAM format.
-- **`{prefix}srt.bam`**: Bowtie1 alignment in sorted and indexed BAM format.
-- **`{prefix}srt.bam.bai`**: Bowtie1 alignment index.
-- **`{prefix}log`**: Trimming and alignment summary and logs.
-- **`{prefix}counts.tsv`**: A tab-delimited text table with the sgRNA name (1st column) and its total read count (2nd column).
-- **`{prefix}table.tsv`**: A tab-delimited text table containing the read count (1st column), actual aligned sequence (2nd column), and sgRNA name (3rd column).
+- **`{prefix}srt.bam`** and **`{prefix}srt.bam.bai`**: Sorted alignment and index.
+- **`{prefix}idxstats.tsv`**: Raw `samtools idxstats` output.
+- **`{prefix}counts.tsv`**: Compatibility output containing nonzero guides as `guide_id` and `count`, without a header.
+- **`{prefix}guide_counts.tsv`**: Every guide, including zero-count guides, with count, fraction, RPM, rank, abundance percentile, and top/middle/bottom 10% group.
+- **`{prefix}distribution.tsv`**: Library coverage, count quantiles, Gini coefficient, top/bottom 10% read totals, and their ratio.
+- **`{prefix}table.tsv`**: Compatibility output (`guide_id`, `sequence`, `count`) for nonzero guides, without a header.
+- **`{prefix}log`**: Guide-table detection, trimming, and alignment logs.
+
+The `top10_bottom10_read_ratio` is the sum of reads assigned to the most abundant 10% of guides divided by the sum assigned to the least abundant 10%. Group size is rounded up to include at least one guide. The value is `Inf` when the bottom group has zero reads and the top group does not, or `NA` when both groups have zero reads.
 
 ------
 Author [@zhaoshuoxp](https://github.com/zhaoshuoxp) 
