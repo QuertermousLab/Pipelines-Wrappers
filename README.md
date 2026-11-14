@@ -156,6 +156,7 @@ help message can be shown by `ATACseq.sh -h`
     -i [str] Custom chromap genome index (only valid with -c option)
     -r [str] Custom chromap genome reference (only valid with -c option)
     -z [str] Custom chromosome size table
+    -M [str] MACS2 callpeak options (default: '--keep-dup all --nomodel --shift -75 --extsize 150 -q 0.05')
     -h Print this help message
 ```
 
@@ -345,6 +346,8 @@ Usage: RNAseq.sh <options> -m meta.txt </PATH/to/fastq/>
     -i [str] Custom STAR index PATH
     -g [str] Custom Reference GTF transcripts PATH
     -t [int] Threads (1 default)
+    -c [str] /PATH/to/comparisons.txt: DESeq2 comparisons, one per line, "<group A><TAB><group B>"
+             (log2 fold change of A over B); default: every pair of groups
     -p prepare meta.txt
     -n Nextera adapters (Truseq default)
     -h Print this help message

@@ -31,6 +31,8 @@ help(){
     -i [str] Custom STAR index PATH
     -g [str] Custom Reference GTF transcripts PATH
     -t [int] Threads (1 default)
+    -c [str] /PATH/to/comparisons.txt: DESeq2 comparisons, one per line, "<group A><TAB><group B>"
+             (log2 fold change of A over B); default: every pair of groups
     -p prepare meta.txt
     -n Nextera adapters (Truseq default)
     -h Print this help message
@@ -127,7 +129,7 @@ fi
 
 prepare_meta=0
 
-while getopts "m:t:s:g:nhi:p" arg
+while getopts "m:t:s:g:nhi:pc:" arg
 do
 	case $arg in
 		m) meta=$OPTARG;;
@@ -148,6 +150,7 @@ do
 		   gG='AGATGTGTATAAGAGACAG';;
 		i) STAR_idx=$OPTARG;;
 		p) prepare_meta=1;;
+		c) comparisons=$OPTARG;;
 		h) help ;;
 		?) help 1;;
 	esac
@@ -170,6 +173,10 @@ fi
 [ "$#" -eq 1 ] && [ -d "$1" ] || { echo "Exactly one FASTQ directory is required" >&2; help 1; }
 [ -n "${meta:-}" ] || { echo "-m <meta.txt> is required" >&2; help 1; }
 [ -f "$meta" ] || { echo "Meta file not found: $meta" >&2; exit 1; }
+if [ -n "${comparisons:-}" ]; then
+	[ -f "$comparisons" ] || { echo "Comparisons file not found: $comparisons" >&2; exit 1; }
+	comparisons=$(readlink -f "$comparisons")
+fi
 [ -n "${STAR_idx:-}" ] || { echo "Select -s <hg|mm> or provide -i <STAR index>" >&2; exit 1; }
 [ -d "$STAR_idx" ] || { echo "STAR index directory not found: $STAR_idx" >&2; exit 1; }
 [ -n "${gtf:-}" ] || { echo "Select -s <hg|mm> or provide -g <GTF>" >&2; exit 1; }
@@ -219,7 +226,7 @@ main(){
 		sweep(rate, 2, totals, "/") * 1e6 }
 	
 	names(data)[7:ncol(data)] ->sample
-	sub(pattern="\\.bam$", replacement="", sample) ->sampleNames
+	sub(pattern="[.]bam$", replacement="", sample) ->sampleNames
 	if (identical(as.character(meta\$Sample), sampleNames)){
 
 		names(data)[7:ncol(data)] <- sampleNames
@@ -236,22 +243,29 @@ main(){
 		dds <- DESeq(dds)
 
 		groups<-unique(as.data.frame(database)\$group)
-		for (i in 1:(length(groups) - 1)) {
-			for (j in (i + 1):length(groups)) {
-			contrast <- c("group", groups[i], groups[j])
+		# comparisons: the -c file (group A, group B per line), else every pair of groups
+		if (length(options) >= 3 && nzchar(options[3])) {
+			pairs <- read.table(options[3], header=F, sep="\t", colClasses="character", comment.char="#", blank.lines.skip=T)
+			missing <- setdiff(unique(c(pairs[[1]], pairs[[2]])), groups)
+			if (length(missing) > 0) stop(paste("Comparison groups not in meta.txt:", paste(missing, collapse=", ")))
+		} else {
+			pairs <- do.call(rbind, lapply(1:(length(groups) - 1), function(i) data.frame(V1=groups[i], V2=groups[(i + 1):length(groups)])))
+		}
+		for (k in seq_len(nrow(pairs))) {
+			contrast <- c("group", pairs[k, 1], pairs[k, 2])
 			res <- results(dds, contrast = contrast)
-			file_name <- paste0("DESeq2_", groups[i], "_vs_", groups[j], ".csv")
+			file_name <- paste0("DESeq2_", pairs[k, 1], "_vs_", pairs[k, 2], ".csv")
 			resdata <- merge(as.data.frame(res), tpm, by="row.names",sort=FALSE)
 			names(resdata)[names(resdata)=="Row.names"]="Genes"
 			write.csv(as.data.frame(resdata), file = file_name,row.names=F,quote=F)
-		}}
+		}
 
 	}else{
 		stop("Sample names in meta.txt don't match featureCount output!")
 	}
 EOF
 	chmod 755 deseq.r
-	./deseq.r featureCounts.txt "$2"
+	./deseq.r featureCounts.txt "$2" "${comparisons:-}"
 	#rm deseq.r
 }
 

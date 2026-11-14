@@ -23,6 +23,8 @@ aln='bowtie2'
 aA='CTGTCTCTTATACACATCT'
 # default 1 core to run
 threads=1
+# MACS2 callpeak options after -t/-g/-n/-f (-M replaces them)
+macs2_opts='--keep-dup all --nomodel --shift -75 --extsize 150 -q 0.05'
 # genome build url
 bw2index_hg19='/nfs/baldar/quanyiz/genome/hg19/Bowtie2index/hg19.bowtie2'
 bw2index_hg38='/nfs/baldar/quanyiz/genome/hg38/Bowtie2index/hg38bowtie2'
@@ -64,6 +66,7 @@ help(){
     -i [str] Custom chromap genome index (only valid with -c option)
     -r [str] Custom chromap genome reference (only valid with -c option)
     -z [str] Custom chromosome size table
+    -M [str] MACS2 callpeak options (default: '--keep-dup all --nomodel --shift -75 --extsize 150 -q 0.05')
     -h Print this help message
 EOF
 	# error paths call `help 1` so a bad invocation actually exits non-zero
@@ -198,7 +201,7 @@ peak_calling(){
 		# broad peak calling
 		cd macs2
 		echo "MACS2 version >= 2.1.1 required!"
-		macs2 callpeak -t ../${2}_se.bed -g $sp -n ${2} -f BED --keep-dup all --nomodel --shift -75 --extsize 150 -q 0.05
+		macs2 callpeak -t ../${2}_se.bed -g $sp -n ${2} -f BED $macs2_opts
 		# Blacklist filter 
 		intersectBed -v -a ${2}_peaks.narrowPeak -b $blkt_file > ${2}_filtered.bed
 		cd ..
@@ -209,7 +212,7 @@ peak_calling(){
 		# broad peak calling
 		cd macs2
 		echo "MACS2 version >= 2.1.1 required!"
-		macs2 callpeak -t ../${2}_se.bed -g $sp -n ${2} -f BED --keep-dup all --nomodel --shift -75 --extsize 150 -q 0.05
+		macs2 callpeak -t ../${2}_se.bed -g $sp -n ${2} -f BED $macs2_opts
 		# Blacklist filter 
 		intersectBed -v -a ${2}_peaks.narrowPeak -b $blkt_file > ${2}_filtered.bed
 		cd ..
@@ -247,12 +250,12 @@ chromap_total(){
 	if [ $2 = 'se' ];then
 		mv ../${1}_pri.bed ../${1}_se.bed
 		echo "MACS2 version >= 2.1.1 required!"
-		macs2 callpeak -t ../${1}_se.bed -g $sp -n ${1} -f BED --keep-dup all --nomodel --shift -75 --extsize 150 -q 0.05
+		macs2 callpeak -t ../${1}_se.bed -g $sp -n ${1} -f BED $macs2_opts
 		
 	else
 		mv ../${1}_pri.bed ../${1}_pe.bed 
 		echo "MACS2 version >= 2.1.1 required!"
-		macs2 callpeak -t ../${1}_se.bed -g $sp -n ${1} -f BED --keep-dup all --nomodel --shift -75 --extsize 150 -q 0.05
+		macs2 callpeak -t ../${1}_se.bed -g $sp -n ${1} -f BED $macs2_opts
 	fi
 	# Blacklist filter (the -b was missing here, so this never actually filtered)
 	intersectBed -v -a ${1}_peaks.narrowPeak -b $blkt_file > ${1}_filtered.bed
@@ -270,7 +273,7 @@ get_blacklist(){
 	[ -s bklt ] || { echo "ERROR: downloaded blacklist is empty: $1" >&2; exit 1; }
 }
 
-while getopts "g:x:b:m:t:sp:z:i:r:ch" arg
+while getopts "g:x:b:m:t:sp:z:i:r:chM:" arg
 do
 	case $arg in
 		g) if [ $OPTARG = "hg19" ]; then
@@ -310,6 +313,7 @@ do
 		r) chromapref=$OPTARG;;
 		i) chromapindex=$OPTARG;;
 		c) aln='chromap';;
+		M) macs2_opts=$OPTARG;;
 		h) help ;;
 		?) help 1;;
 	esac
