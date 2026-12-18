@@ -206,7 +206,7 @@ main(){
 
 	mv -- "${trimmed_files[@]}" TRIMMED/
 
-	featureCounts -a "$gtf" -g gene_name -T "$threads" -p -t exon -o featureCounts.txt "${bam_files[@]}"
+	featureCounts -a "$gtf" -g gene_name -T "$threads" -p --countReadPairs -t exon -o featureCounts.txt "${bam_files[@]}"
 
 	mv -- "${bam_files[@]}" BAM/
 	mv -- "${junction_files[@]}" BAM/
