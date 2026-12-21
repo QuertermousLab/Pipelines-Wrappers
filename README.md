@@ -387,7 +387,7 @@ This script automatically performs pairwise differential gene expression (DEG) a
 
 ## chrombpnet.sh
 
-This script automates the complete ChromBPNet workflow, from peak calling to final model training. It is designed to handle multiple clusters/cell types in parallel and features an advanced, dynamic peak downsampling module to balance single-cell data.
+Run peak calling, train a shared bias model and fit five models per cluster with the [QuertermousLab fork](https://github.com/QuertermousLab/chrombpnet-refactor). The default uses JAX on CUDA and eight CPUs, including parallel MEME motif reports. Install MACS2 on PATH and use a fresh working directory when changing engines, inputs or motif databases. The GPU scheduler respects `CUDA_VISIBLE_DEVICES`.
 
 #### Input
 
@@ -409,7 +409,7 @@ Fibroblast    /path/to/fragments/Fibroblast.tsv.gz
 If you don't have a merged fragment file for the bias model, the script will create one automatically by merging all fragments in your input list. **⚠️ Warning:** Ensure your temp directory partition has enough disk space (2-3x total size of fragments) for sorting.
 
 ```
-conda activate chrombpnet
+conda activate chrombpnet-jax
 ./chrombpnet.sh -i input_list.txt
 ```
 
@@ -433,6 +433,12 @@ If you already have a merged bias fragment file, specify it with `-b` to save ti
 ./chrombpnet.sh -i input_list.txt -b /path/to/merged_fragments.tsv.gz
 ```
 
+#### CPU budget and motif database
+
+```bash
+./chrombpnet.sh -i input_list.txt --cpus 4 --motif-db chrombpnet
+```
+
 #### Custom Genome / Configuration
 
 You can override default paths (hg38) using flags:
@@ -452,27 +458,29 @@ You can override default paths (hg38) using flags:
 | Flag     | Description                                                  | Default                                              |
 | -------- | ------------------------------------------------------------ | ---------------------------------------------------- |
 | **`-i`** | **[Required]** Input file list                               | N/A                                                  |
+| **`-j`, `--cpus`** | CPU budget for preprocessing, training and report workers | 8 |
+| **`--engine`** | Engine installed in the active environment | jax |
+| **`--device`** | cuda or cpu | cuda |
+| **`--motif-db`** | human, mouse, chrombpnet (legacy) or a MEME file | human |
 | **`-s`** | Enable advanced downsampling (Robust Scaled Knee + Proportional Fallback) | Disabled                                             |
 | **`-t`** | Target peak count for downsampling (requires `-s`)           | 300000                                               |
 | **`-b`** | Bias fragments file (`.tsv.gz`)                              | Auto-merge from input list                           |
-| **`-g`** | Genome FASTA                                                 | `/home/quanyiz/genome/hg38/hg38.fa`                  |
-| **`-c`** | Chromosome sizes                                             | `/home/quanyiz/genome/hg38/hg38.chrom.sizes`         |
-| **`-l`** | Blacklist BED                                                | `/home/quanyiz/genome/hg38/hg38-blacklist.v2.bed`    |
-| **`-f`** | Fold 0 JSON                                                  | `/home/quanyiz/genome/bias_models/folds/fold_0.json` |
-| **`-d`** | Folds directory                                              | `/home/quanyiz/genome/bias_models/folds`             |
-
-Export to Sheets
+| **`-g`** | Genome FASTA                                                 | `~/baldar/genome/hg38/hg38.fa`                  |
+| **`-c`** | Chromosome sizes                                             | `~/baldar/genome/hg38/hg38.chrom.sizes`         |
+| **`-l`** | Blacklist BED                                                | `~/baldar/genome/hg38/hg38-blacklist.v2.bed`    |
+| **`-f`** | Fold 0 JSON                                                  | `~/baldar/genome/bias_models/folds/fold_0.json` |
+| **`-d`** | Folds directory                                              | `~/baldar/genome/bias_models/folds`             |
 
 ------
 
 #### Output Structure
 
-All outputs are generated in the `./results` folder or the directory where the script is executed:
+The script writes outputs in the working directory. Each completed JAX fold contains `models/chrombpnet_nobias.keras`, `auxiliary/filtered.peaks.bed` and `evaluation/overall_report.pdf`.
 
 ```
 ./
 ├── macs2/          # MACS2 peaks, logs, and final union peak files
-├── bias/           # Global bias model output (bias.h5)
+├── bias/           # Global bias model output (bias.keras)
 ├── models/         # Final ChromBPNet models (organized per cluster/fold)
 └── tmp/            # Intermediate files (can be safely deleted after a successful run)
 ```

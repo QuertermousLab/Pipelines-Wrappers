@@ -3,13 +3,15 @@ set -Eeo pipefail
 
 # ================= Default Configuration =================
 # Genome Paths
-DEFAULT_GENOME_FA="/home/quanyiz/genome/hg38/hg38.fa"
-DEFAULT_CHROM_SIZES="/home/quanyiz/genome/hg38/hg38.chrom.sizes"
-DEFAULT_BLACKLIST="/home/quanyiz/genome/hg38/hg38-blacklist.v2.bed"
+GENOME_ROOT="$HOME/baldar/genome"
+[[ -d $GENOME_ROOT ]] || GENOME_ROOT="$HOME/genome"
+DEFAULT_GENOME_FA="$GENOME_ROOT/hg38/hg38.fa"
+DEFAULT_CHROM_SIZES="$GENOME_ROOT/hg38/hg38.chrom.sizes"
+DEFAULT_BLACKLIST="$GENOME_ROOT/hg38/hg38-blacklist.v2.bed"
 
 # Folds Paths
-DEFAULT_FOLDS_JSON="/home/quanyiz/genome/bias_models/folds/fold_0.json"
-DEFAULT_FOLDS_DIR="/home/quanyiz/genome/bias_models/folds"
+DEFAULT_FOLDS_JSON="$GENOME_ROOT/bias_models/folds/fold_0.json"
+DEFAULT_FOLDS_DIR="$GENOME_ROOT/bias_models/folds"
 
 # Initialize Variables
 INPUT_FILE=""
@@ -23,6 +25,10 @@ BIAS_FRAGMENTS="" # Defaults to empty, triggering auto-merge logic
 # Downsample Configurations
 ENABLE_DOWNSAMPLE=false
 TARGET_PEAKS=300000
+CPUS=${CHROMBPNET_CPUS:-8}
+ENGINE=${CHROMBPNET_ENGINE:-jax}
+DEVICE=${CHROMBPNET_DEVICE:-cuda}
+MOTIF_DB=${CHROMBPNET_MOTIF_DB:-human}
 
 # ================= Helper Functions =================
 usage() {
@@ -32,6 +38,10 @@ usage() {
     echo "  -i  Input file (2 columns: ClusterName FragmentPath)"
     echo ""
     echo "Options:"
+    echo "  -j, --cpus N       CPU budget for the pipeline and motif reports [Default: 8]"
+    echo "  --engine NAME      jax (default), tensorflow, tensorflow-old or pytorch"
+    echo "  --device NAME      cuda (default) or cpu"
+    echo "  --motif-db DB      human (default), mouse, chrombpnet or a MEME file"
     echo "  -s  Enable advanced downsampling (Robust Scaled Knee + Proportional Fallback)"
     echo "  -t  Target peak count for downsampling [Default: $TARGET_PEAKS]"
     echo "  -b  Bias Fragments File [Default: Auto-merge from input list]"
@@ -45,21 +55,38 @@ usage() {
 }
 
 # ================= Argument Parsing =================
-while getopts "i:g:c:l:f:d:b:st:h" opt; do
-    case "$opt" in
-        i) INPUT_FILE="$OPTARG" ;;
-        g) GENOME_FA="$OPTARG" ;;
-        c) CHROM_SIZES="$OPTARG" ;;
-        l) BLACKLIST="$OPTARG" ;;
-        f) FOLDS_JSON="$OPTARG" ;;
-        d) FOLDS_DIR="$OPTARG" ;;
-        b) BIAS_FRAGMENTS="$OPTARG" ;;
-        s) ENABLE_DOWNSAMPLE=true ;;
-        t) TARGET_PEAKS="$OPTARG" ;;
-        h) usage 0 ;;
-        *) usage 1 ;;
+options=$(getopt -o i:g:c:l:f:d:b:st:j:h -l cpus:,engine:,device:,motif-db:,help -- "$@") || usage 2
+eval "set -- $options"
+while true; do
+    case "$1" in
+        -i) INPUT_FILE=$2 ;;
+        -g) GENOME_FA=$2 ;;
+        -c) CHROM_SIZES=$2 ;;
+        -l) BLACKLIST=$2 ;;
+        -f) FOLDS_JSON=$2 ;;
+        -d) FOLDS_DIR=$2 ;;
+        -b) BIAS_FRAGMENTS=$2 ;;
+        -s) ENABLE_DOWNSAMPLE=true; shift; continue ;;
+        -t) TARGET_PEAKS=$2 ;;
+        -j|--cpus) CPUS=$2 ;;
+        --engine) ENGINE=$2 ;;
+        --device) DEVICE=$2 ;;
+        --motif-db) MOTIF_DB=$2 ;;
+        -h|--help) usage 0 ;;
+        --) shift; break ;;
+        *) usage 2 ;;
     esac
+    shift 2
 done
+(( $# == 0 )) || usage 2
+[[ $CPUS =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive CPU count" >&2; exit 2; }
+case "$ENGINE" in
+    jax|tensorflow) EXT=keras ;;
+    pytorch) EXT=pt ;;
+    tensorflow-old) EXT=h5 ;;
+    *) echo "Unknown engine: $ENGINE" >&2; exit 2 ;;
+esac
+[[ $DEVICE == cuda || $DEVICE == cpu ]] || { echo "Expected --device cuda or cpu" >&2; exit 2; }
 
 # Validation
 if [[ -z "$INPUT_FILE" ]]; then
@@ -85,7 +112,7 @@ for fold in {0..4}; do
         exit 1
     }
 done
-for program in macs2 bedtools intersectBed chrombpnet sort; do
+for program in macs2 bedtools intersectBed chrombpnet sort python taskset; do
     command -v "$program" >/dev/null 2>&1 || { echo "Error: $program not found" >&2; exit 1; }
 done
 if [ -z "$BIAS_FRAGMENTS" ]; then
@@ -97,12 +124,30 @@ elif [ ! -f "$BIAS_FRAGMENTS" ]; then
     exit 1
 fi
 
+# Bound native pools as well as JAX/XLA, which uses the process CPU affinity.
+cpu_list=$(python -c 'import os, sys; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:int(sys.argv[1])])))' "$CPUS")
+taskset -pc "$cpu_list" "$$" >/dev/null
+export OMP_NUM_THREADS="$CPUS" MKL_NUM_THREADS="$CPUS" OPENBLAS_NUM_THREADS="$CPUS"
+export NUMBA_NUM_THREADS="$CPUS" NUMEXPR_NUM_THREADS="$CPUS" TF_NUM_INTRAOP_THREADS="$CPUS"
+export TF_NUM_INTEROP_THREADS=1 XLA_PYTHON_CLIENT_PREALLOCATE=false MPLBACKEND=Agg
+if [[ $DEVICE == cpu ]]; then
+    export CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu
+else
+    # Match numeric CUDA masks to the device indices reported by nvidia-smi.
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
+fi
+if ! chrombpnet pipeline --help | grep -F -- '--tomtom-workers' >/dev/null; then
+    echo "Activate chrombpnet-jax with the QuertermousLab fork of chrombpnet-refactor." >&2
+    exit 1
+fi
+pipeline_options=(--engine "$ENGINE" --device "$DEVICE" --tomtom-workers "$CPUS" --motif-db "$MOTIF_DB")
+
 input_rows=0
 input_errors=0
-while read -r cluster frag_file; do
+while read -r cluster frag_file || [[ -n "$cluster" ]]; do
     [[ -z "$cluster" || "$cluster" =~ ^# ]] && continue
     input_rows=$((input_rows + 1))
-    if [[ ! "$cluster" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    if [[ ! "$cluster" =~ ^[A-Za-z0-9_.-]+$ || $cluster == . || $cluster == .. ]]; then
         echo "Error: Invalid cluster name '$cluster'; use letters, digits, dot, underscore, or hyphen" >&2
         input_errors=$((input_errors + 1))
     fi
@@ -115,29 +160,36 @@ done < "$INPUT_FILE"
 [ "$input_errors" -eq 0 ] || exit 1
 
 # ================= GPU Detection & Management =================
-echo "================================================"
-echo ">>> Detecting Available GPUs"
-if ! command -v nvidia-smi &> /dev/null; then
-    echo "Error: nvidia-smi not found. Cannot detect GPUs."
-    exit 1
+FREE_MEM_THRESHOLD=${CHROMBPNET_GPU_MAX_USED_MB:-2000}
+[[ $FREE_MEM_THRESHOLD =~ ^[0-9]+$ ]] || { echo "Invalid GPU memory threshold" >&2; exit 2; }
+ALL_GPUS=()
+if [[ $DEVICE == cpu ]]; then
+    ALL_GPUS=(cpu)
+else
+    visible=",${CUDA_VISIBLE_DEVICES// /},"
+    while IFS=, read -r gpu uuid; do
+        uuid=${uuid// /}
+        if [[ ! ${CUDA_VISIBLE_DEVICES+x} || $visible == *",$gpu,"* || $visible == *",$uuid,"* ]]; then
+            ALL_GPUS+=("$gpu")
+        fi
+    done < <(nvidia-smi --query-gpu=index,uuid --format=csv,noheader)
+    (( ${#ALL_GPUS[@]} )) || { echo "No permitted GPUs. Check CUDA_VISIBLE_DEVICES." >&2; exit 1; }
 fi
-
-FREE_MEM_THRESHOLD=2000 
-
-get_hardware_free_gpus() {
-    nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits | \
-    awk -v thresh="$FREE_MEM_THRESHOLD" -F', ' '$2 < thresh {print $1}'
-}
-
-mapfile -t ALL_GPUS < <(nvidia-smi --query-gpu=index --format=csv,noheader)
 NUM_GPUS=${#ALL_GPUS[@]}
 
-if [ "$NUM_GPUS" -eq 0 ]; then
-    echo "Error: No GPUs available on this system."
-    exit 1
-fi
-echo "Detected $NUM_GPUS total GPU(s) on the system."
-
+get_hardware_free_gpus() {
+    if [[ $DEVICE == cpu ]]; then
+        echo cpu
+        return
+    fi
+    local gpu used
+    while IFS=, read -r gpu used; do
+        used=${used// /}
+        if [[ " ${ALL_GPUS[*]} " == *" $gpu "* && $used =~ ^[0-9]+$ ]] && (( used < FREE_MEM_THRESHOLD )); then
+            echo "$gpu"
+        fi
+    done < <(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits)
+}
 
 # ================= Configuration Summary =================
 echo "================================================"
@@ -149,7 +201,10 @@ echo "Chrom Sizes:     $CHROM_SIZES"
 echo "Blacklist:       $BLACKLIST"
 echo "Bias Fragments:  ${BIAS_FRAGMENTS:-[Auto Merge]}"
 echo "Downsample:      $ENABLE_DOWNSAMPLE (Target: $TARGET_PEAKS)"
-echo "Available GPUs:  $NUM_GPUS"
+echo "Engine:          $ENGINE ($DEVICE)"
+echo "Devices:         ${ALL_GPUS[*]}"
+echo "CPU limit:       $CPUS ($cpu_list)"
+echo "Motif database:  $MOTIF_DB"
 echo "================================================"
 
 # Setup Directory Structure
@@ -170,6 +225,15 @@ echo ">>> Step 1: Running MACS2 Callpeak (CPU Mode)"
 
 peak_pids=()
 peak_clusters=()
+peak_failures=0
+
+wait_for_peak() {
+    local index=$1
+    if ! wait "${peak_pids[index]}"; then
+        echo "MACS2 failed for ${peak_clusters[index]}. See ${MACS2_DIR}/${peak_clusters[index]}.macs2.log" >&2
+        peak_failures=$((peak_failures + 1))
+    fi
+}
 
 while read -r cluster frag_file || [[ -n "$cluster" ]]; do
     [[ -z "$cluster" || "$cluster" =~ ^# ]] && continue
@@ -181,7 +245,10 @@ while read -r cluster frag_file || [[ -n "$cluster" ]]; do
         continue
     fi
 
-    macs2 callpeak \
+    if (( ${#peak_pids[@]} >= CPUS )); then
+        wait_for_peak "$(( ${#peak_pids[@]} - CPUS ))"
+    fi
+    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 macs2 callpeak \
         -t "$frag_file" \
         -f BED \
         -g hs \
@@ -196,15 +263,13 @@ while read -r cluster frag_file || [[ -n "$cluster" ]]; do
     peak_clusters+=("$cluster")
 done < "$INPUT_FILE"
 
-peak_failures=0
-for index in "${!peak_pids[@]}"; do
-    if ! wait "${peak_pids[index]}"; then
-        echo "Error: MACS2 failed for ${peak_clusters[index]}; see ${MACS2_DIR}/${peak_clusters[index]}.macs2.log" >&2
-        peak_failures=$((peak_failures + 1))
+for ((index=0; index<${#peak_pids[@]}; index++)); do
+    if (( index + CPUS >= ${#peak_pids[@]} )); then
+        wait_for_peak "$index"
     fi
 done
 [ "$peak_failures" -eq 0 ] || exit 1
-while read -r cluster frag_file; do
+while read -r cluster frag_file || [[ -n "$cluster" ]]; do
     [[ -z "$cluster" || "$cluster" =~ ^# ]] && continue
     [ -s "${MACS2_DIR}/${cluster}_peaks.narrowPeak" ] || {
         echo "Error: MACS2 produced no usable peak file for $cluster" >&2
@@ -376,41 +441,28 @@ fi
 echo "Step 2 Done."
 
 # ================= Step 3: Training Bias Model =================
-echo ">>> Step 3: Training Bias Model (Dynamic GPU Allocation)"
+echo ">>> Step 3: Training Bias Model (Dynamic Device Allocation)"
 
-if [[ -z "$BIAS_FRAGMENTS" ]]; then
-    echo "  [Info] No bias fragments file provided (-b). Automatically merging from input list..."
-    MERGED_FRAG="${TMP_DIR}/merged_all_fragments.tsv.gz"
-    awk 'NF >= 2 && $1 !~ /^#/ {print $2}' "$INPUT_FILE" > "${TMP_DIR}/frag_list.txt"
-    
-    echo "  > Merging, Sorting, and Compressing fragments (This may take a while)..."
-    xargs zcat < "${TMP_DIR}/frag_list.txt" | \
-    sort -T "$TMP_DIR" -k1,1V -k2,2n | \
-    bgzip > "$MERGED_FRAG"
-    
-    echo "  > Indexing merged fragments..."
-    tabix -p bed "$MERGED_FRAG"
-    
-    BIAS_FRAGMENTS="$MERGED_FRAG"
-    echo "  > Merged file created at: $BIAS_FRAGMENTS"
-fi
-
-if [ ! -f "$BIAS_FRAGMENTS" ]; then
-    echo "  [Error] Bias fragments file not found: $BIAS_FRAGMENTS"
-    exit 1
-fi
-
-BIAS_MODEL_PATH=""
-if [ -s "${BIAS_DIR}/global/models/bias.h5" ]; then
-    BIAS_MODEL_PATH="${BIAS_DIR}/global/models/bias.h5"
-elif [ -s "${BIAS_DIR}/global_bias_models_bias.h5" ]; then
-    BIAS_MODEL_PATH="${BIAS_DIR}/global_bias_models_bias.h5"
-fi
-
-if [ -z "$BIAS_MODEL_PATH" ]; then
+BIAS_MODEL_PATH="$BIAS_DIR/global/models/bias.$EXT"
+if [[ ! -s $BIAS_MODEL_PATH || ! -s $BIAS_DIR/global/evaluation/overall_report.pdf ]]; then
+    if [[ -d $BIAS_DIR/global/models ]]; then
+        echo "Incomplete bias run or different checkpoint format in $BIAS_DIR/global. Use a fresh output directory." >&2
+        exit 1
+    fi
+    if [[ -z $BIAS_FRAGMENTS ]]; then
+        echo "  > Merging, sorting and indexing fragments for the shared bias model..."
+        BIAS_FRAGMENTS="$TMP_DIR/merged_all_fragments.tsv.gz"
+        while read -r cluster frag_file || [[ -n "$cluster" ]]; do
+            [[ -z "$cluster" || "$cluster" =~ ^# ]] && continue
+            zcat -- "$frag_file" || exit 1
+        done < "$INPUT_FILE" | \
+            sort --parallel="$CPUS" -T "$TMP_DIR" -k1,1V -k2,2n | \
+            bgzip -@ "$CPUS" > "$BIAS_FRAGMENTS"
+        tabix -f -p bed "$BIAS_FRAGMENTS"
+    fi
     BIAS_GPU=""
     while [ -z "$BIAS_GPU" ]; do
-        free_gpus=($(get_hardware_free_gpus))
+        mapfile -t free_gpus < <(get_hardware_free_gpus)
         if [ ${#free_gpus[@]} -gt 0 ]; then
             BIAS_GPU="${free_gpus[0]}"
         else
@@ -419,9 +471,9 @@ if [ -z "$BIAS_MODEL_PATH" ]; then
         fi
     done
 
-    echo "  > Training global bias model using actual free GPU: ${BIAS_GPU}"
+    echo "  > Training global bias model using device: ${BIAS_GPU}"
     
-    CUDA_VISIBLE_DEVICES=$BIAS_GPU chrombpnet bias pipeline \
+    CUDA_VISIBLE_DEVICES="${BIAS_GPU%cpu}" chrombpnet bias pipeline "${pipeline_options[@]}" \
         -ifrag "$BIAS_FRAGMENTS" \
         -d "ATAC" \
         -g "$GENOME_FA" \
@@ -433,12 +485,8 @@ if [ -z "$BIAS_MODEL_PATH" ]; then
         -o "$BIAS_DIR/global" \
         --tmpdir "$TMP_DIR"
     
-    if [ -s "${BIAS_DIR}/global/models/bias.h5" ]; then
-        BIAS_MODEL_PATH="${BIAS_DIR}/global/models/bias.h5"
-    elif [ -s "${BIAS_DIR}/global_bias_models_bias.h5" ]; then
-        BIAS_MODEL_PATH="${BIAS_DIR}/global_bias_models_bias.h5"
-    else
-        echo "Error: Bias model training failed."
+    if [[ ! -s $BIAS_MODEL_PATH || ! -s $BIAS_DIR/global/evaluation/overall_report.pdf ]]; then
+        echo "Bias pipeline did not create its model and report." >&2
         exit 1
     fi
 else
@@ -448,7 +496,12 @@ fi
 echo "Step 3 Done. Using Bias Model: $BIAS_MODEL_PATH"
 
 # ================= Step 4: Training Cluster Models =================
-echo ">>> Step 4: Training Cluster Models (Parallel on $NUM_GPUS GPUs)"
+echo ">>> Step 4: Training Cluster Models ($NUM_GPUS eligible devices)"
+
+model_complete() {
+    [[ -s $1/models/chrombpnet_nobias.$EXT && -s $1/evaluation/overall_report.pdf &&
+       -s $1/auxiliary/filtered.peaks.bed ]]
+}
 
 declare -A gpu_pids
 model_failure_markers=()
@@ -456,7 +509,7 @@ for gpu in "${ALL_GPUS[@]}"; do
     gpu_pids[$gpu]=""
 done
 
-while read -r cluster frag_file; do
+while read -r cluster frag_file || [[ -n "$cluster" ]]; do
     [[ -z "$cluster" || "$cluster" =~ ^# ]] && continue
     
     echo "Queuing Cluster: ${cluster}"
@@ -467,9 +520,13 @@ while read -r cluster frag_file; do
         current_tmp_dir="${TMP_DIR}/${cluster}_fold${fold}"
         mkdir -p "$current_out_dir" "$current_tmp_dir"
         
-        if [ -s "${current_out_dir}/models/chrombpnet_nobias.h5" ]; then
+        if model_complete "$current_out_dir"; then
             echo "    Fold ${fold} for ${cluster} already finished. Skipping."
             continue
+        fi
+        if [[ -d $current_out_dir/models ]]; then
+            echo "Incomplete run or different checkpoint format in $current_out_dir. Use a fresh output directory." >&2
+            exit 1
         fi
         failure_marker="${current_out_dir}/.training_failed"
         rm -f "$failure_marker"
@@ -477,7 +534,7 @@ while read -r cluster frag_file; do
         
         assigned_gpu=""
         while [ -z "$assigned_gpu" ]; do
-            hardware_free_gpus=($(get_hardware_free_gpus))
+            mapfile -t hardware_free_gpus < <(get_hardware_free_gpus)
         
             for gpu in "${hardware_free_gpus[@]}"; do
                 pid=${gpu_pids[$gpu]}
@@ -492,10 +549,10 @@ while read -r cluster frag_file; do
             fi
         done
         
-        echo "  > Assigned [${cluster} - Fold ${fold}] to currently available GPU ${assigned_gpu}"
+        echo "  > Assigned [${cluster} - Fold ${fold}] to device ${assigned_gpu}"
         
         (
-            if CUDA_VISIBLE_DEVICES="$assigned_gpu" chrombpnet pipeline \
+            if CUDA_VISIBLE_DEVICES="${assigned_gpu%cpu}" chrombpnet pipeline "${pipeline_options[@]}" \
                     -ifrag "$frag_file" \
                     -d "ATAC" \
                     -g "$GENOME_FA" \
@@ -507,11 +564,11 @@ while read -r cluster frag_file; do
                     -o "$current_out_dir" \
                     --tmpdir "$current_tmp_dir" \
                     > "${current_out_dir}/train.log" 2>&1; then
-                if [ -s "${current_out_dir}/models/chrombpnet_nobias.h5" ]; then
-                    echo "    [Done] ${cluster} - Fold ${fold} finished on GPU ${assigned_gpu}"
+                if model_complete "$current_out_dir"; then
+                    echo "    [Done] ${cluster} - Fold ${fold} finished on device ${assigned_gpu}"
                 else
                     printf '3\n' > "$failure_marker"
-                    echo "    [Failed] ${cluster} - Fold ${fold} returned success but its model is missing" >&2
+                    echo "    [Failed] ${cluster} - Fold ${fold} has incomplete output" >&2
                     exit 3
                 fi
             else
