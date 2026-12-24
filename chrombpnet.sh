@@ -24,6 +24,7 @@ BIAS_FRAGMENTS="" # Defaults to empty, triggering auto-merge logic
 
 # Downsample Configurations
 ENABLE_DOWNSAMPLE=false
+KEEP_INTERMEDIATES=false
 TARGET_PEAKS=300000
 CPUS=${CHROMBPNET_CPUS:-8}
 ENGINE=${CHROMBPNET_ENGINE:-jax}
@@ -42,6 +43,7 @@ usage() {
     echo "  --engine NAME      jax (default), tensorflow, tensorflow-old or pytorch"
     echo "  --device NAME      cuda (default) or cpu"
     echo "  --motif-db DB      human (default), mouse, chrombpnet or a MEME file"
+    echo "  --keep-intermediates  Skip automatic cleanup and BigWig linking after all folds succeed"
     echo "  -s  Enable advanced downsampling (Robust Scaled Knee + Proportional Fallback)"
     echo "  -t  Target peak count for downsampling [Default: $TARGET_PEAKS]"
     echo "  -b  Bias Fragments File [Default: Auto-merge from input list]"
@@ -55,7 +57,7 @@ usage() {
 }
 
 # ================= Argument Parsing =================
-options=$(getopt -o i:g:c:l:f:d:b:st:j:h -l cpus:,engine:,device:,motif-db:,help -- "$@") || usage 2
+options=$(getopt -o i:g:c:l:f:d:b:st:j:h -l cpus:,engine:,device:,motif-db:,keep-intermediates,help -- "$@") || usage 2
 eval "set -- $options"
 while true; do
     case "$1" in
@@ -72,6 +74,7 @@ while true; do
         --engine) ENGINE=$2 ;;
         --device) DEVICE=$2 ;;
         --motif-db) MOTIF_DB=$2 ;;
+        --keep-intermediates) KEEP_INTERMEDIATES=true; shift; continue ;;
         -h|--help) usage 0 ;;
         --) shift; break ;;
         *) usage 2 ;;
@@ -142,21 +145,27 @@ if ! chrombpnet pipeline --help | grep -F -- '--tomtom-workers' >/dev/null; then
 fi
 pipeline_options=(--engine "$ENGINE" --device "$DEVICE" --tomtom-workers "$CPUS" --motif-db "$MOTIF_DB")
 
-input_rows=0
+clusters=()
+declare -A seen_clusters
 input_errors=0
 while read -r cluster frag_file || [[ -n "$cluster" ]]; do
     [[ -z "$cluster" || "$cluster" =~ ^# ]] && continue
-    input_rows=$((input_rows + 1))
     if [[ ! "$cluster" =~ ^[A-Za-z0-9_.-]+$ || $cluster == . || $cluster == .. ]]; then
         echo "Error: Invalid cluster name '$cluster'; use letters, digits, dot, underscore, or hyphen" >&2
         input_errors=$((input_errors + 1))
+    elif [[ -n ${seen_clusters[$cluster]} ]]; then
+        echo "Error: Duplicate cluster '$cluster' would share fold outputs" >&2
+        input_errors=$((input_errors + 1))
+    else
+        seen_clusters[$cluster]=1
+        clusters+=("$cluster")
     fi
     if [ ! -f "$frag_file" ]; then
         echo "Error: Fragment file not found for $cluster: $frag_file" >&2
         input_errors=$((input_errors + 1))
     fi
 done < "$INPUT_FILE"
-[ "$input_rows" -gt 0 ] || { echo "Error: Input list has no data rows" >&2; exit 1; }
+(( ${#clusters[@]} )) || { echo "Error: Input list has no data rows" >&2; exit 1; }
 [ "$input_errors" -eq 0 ] || exit 1
 
 # ================= GPU Detection & Management =================
@@ -213,12 +222,10 @@ OUT_DIR="${BASE_DIR}"
 MACS2_DIR="${OUT_DIR}/macs2"
 BIAS_DIR="${OUT_DIR}/bias"
 MODEL_DIR="${OUT_DIR}/models"
-TMP_DIR="${OUT_DIR}/tmp"
-
-mkdir -p "$MACS2_DIR" "$BIAS_DIR" "$MODEL_DIR" "$TMP_DIR"
-export TMPDIR="${OUT_DIR}/tmp"
-export TEMP="${OUT_DIR}/tmp"
-export TMP="${OUT_DIR}/tmp"
+mkdir -p "$MACS2_DIR" "$BIAS_DIR" "$MODEL_DIR" "$OUT_DIR/tmp"
+# Isolate this run's scratch files from user inputs and previous runs.
+TMP_DIR=$(mktemp -d "$OUT_DIR/tmp/chrombpnet.XXXXXXXX")
+export TMPDIR="$TMP_DIR" TEMP="$TMP_DIR" TMP="$TMP_DIR"
 
 # ================= Step 1: MACS2 Callpeak =================
 echo ">>> Step 1: Running MACS2 Callpeak (CPU Mode)"
@@ -322,9 +329,6 @@ else
             cp "${MACS2_DIR}/union_baseline.narrowPeak" "${MACS2_DIR}/union_final.narrowPeak"
         else
             echo "  > Baseline ($UNION_BASE) exceeds $TARGET_PEAKS. Calculating Robust Scaled Composite Score..."
-            rm -f "${TMP_DIR}"/*.scored_peaks
-            rm -f "${TMP_DIR}/all_knee_peaks.narrowPeak"
-
             # Use only per-cluster peak files captured before all_peaks.narrowPeak
             # is created; including that union again double-counts every peak.
             for peak_file in "${peak_files[@]}"; do
@@ -390,7 +394,6 @@ else
             else
                 echo "  > Knee method yielded $KNEE_UNION < $TARGET_PEAKS. Falling back to Proportional Scaled Score Quota..."
                 RATIO=$(awk -v t="$TARGET_PEAKS" -v b="$UNION_BASE" 'BEGIN {print t/b}')
-                rm -f "${TMP_DIR}/all_quota_peaks.narrowPeak"
                 for scored_file in "${TMP_DIR}"/*.scored_peaks; do
                     N=$(wc -l < "$scored_file")
                     QUOTA=$(awk -v n="$N" -v r="$RATIO" 'BEGIN {printf "%.0f", n * r}')
@@ -444,7 +447,8 @@ echo "Step 2 Done."
 echo ">>> Step 3: Training Bias Model (Dynamic Device Allocation)"
 
 BIAS_MODEL_PATH="$BIAS_DIR/global/models/bias.$EXT"
-if [[ ! -s $BIAS_MODEL_PATH || ! -s $BIAS_DIR/global/evaluation/overall_report.pdf ]]; then
+bias_marker="$BIAS_DIR/global/.training_failed"
+if [[ -e $bias_marker || ! -s $BIAS_MODEL_PATH || ! -s $BIAS_DIR/global/evaluation/overall_report.pdf ]]; then
     if [[ -d $BIAS_DIR/global/models ]]; then
         echo "Incomplete bias run or different checkpoint format in $BIAS_DIR/global. Use a fresh output directory." >&2
         exit 1
@@ -472,6 +476,9 @@ if [[ ! -s $BIAS_MODEL_PATH || ! -s $BIAS_DIR/global/evaluation/overall_report.p
     done
 
     echo "  > Training global bias model using device: ${BIAS_GPU}"
+    mkdir -p "$BIAS_DIR/global"
+    rm -f "$bias_marker"
+    touch "$bias_marker"
     
     CUDA_VISIBLE_DEVICES="${BIAS_GPU%cpu}" chrombpnet bias pipeline "${pipeline_options[@]}" \
         -ifrag "$BIAS_FRAGMENTS" \
@@ -489,6 +496,7 @@ if [[ ! -s $BIAS_MODEL_PATH || ! -s $BIAS_DIR/global/evaluation/overall_report.p
         echo "Bias pipeline did not create its model and report." >&2
         exit 1
     fi
+    rm -f "$bias_marker"
 else
     echo "  > Bias model found at $BIAS_MODEL_PATH. Skipping training."
 fi
@@ -520,7 +528,8 @@ while read -r cluster frag_file || [[ -n "$cluster" ]]; do
         current_tmp_dir="${TMP_DIR}/${cluster}_fold${fold}"
         mkdir -p "$current_out_dir" "$current_tmp_dir"
         
-        if model_complete "$current_out_dir"; then
+        failure_marker="${current_out_dir}/.training_failed"
+        if [[ ! -e $failure_marker ]] && model_complete "$current_out_dir"; then
             echo "    Fold ${fold} for ${cluster} already finished. Skipping."
             continue
         fi
@@ -528,8 +537,9 @@ while read -r cluster frag_file || [[ -n "$cluster" ]]; do
             echo "Incomplete run or different checkpoint format in $current_out_dir. Use a fresh output directory." >&2
             exit 1
         fi
-        failure_marker="${current_out_dir}/.training_failed"
         rm -f "$failure_marker"
+        # A killed worker must also block cleanup, even if its report exists.
+        touch "$failure_marker"
         model_failure_markers+=("$failure_marker")
         
         assigned_gpu=""
@@ -565,6 +575,7 @@ while read -r cluster frag_file || [[ -n "$cluster" ]]; do
                     --tmpdir "$current_tmp_dir" \
                     > "${current_out_dir}/train.log" 2>&1; then
                 if model_complete "$current_out_dir"; then
+                    rm -f "$failure_marker"
                     echo "    [Done] ${cluster} - Fold ${fold} finished on device ${assigned_gpu}"
                 else
                     printf '3\n' > "$failure_marker"
@@ -596,6 +607,120 @@ done
 if [ "$model_failures" -gt 0 ]; then
     echo "Error: $model_failures cluster model training job(s) failed." >&2
     exit 1
+fi
+
+if [[ $KEEP_INTERMEDIATES == false ]]; then
+    echo ">>> Step 5: Checking all outputs before cleanup"
+    python - "$EXT" "${clusters[@]}" <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import sys
+import uuid
+
+ext, *clusters = sys.argv[1:]
+root = Path.cwd()
+removable = []
+
+
+def local_file(path):
+    return path.is_file() and path.resolve() == path
+
+
+def check_run(run, bias=False):
+    """Preflight every run, including previously completed folds, before deleting anything."""
+    scores = run / "auxiliary/interpret_subsample"
+    evaluation = run / "evaluation"
+    required = [evaluation / "overall_report.pdf", scores / "modisco_results_profile_scores.h5"]
+    if bias:
+        required.append(run / f"models/bias.{ext}")
+        if (scores / "bias.counts_scores.h5").exists():
+            required.append(scores / "modisco_results_counts_scores.h5")
+    else:
+        required.extend([run / f"models/chrombpnet.{ext}", run / f"models/chrombpnet_nobias.{ext}",
+                         run / "auxiliary/filtered.peaks.bed"])
+    if (run / ".training_failed").exists():
+        sys.exit(f"Cleanup cancelled: unsuccessful run in {run}")
+    for path in required:
+        if not local_file(path) or not path.stat().st_size:
+            sys.exit(f"Cleanup cancelled: missing, empty or linked output: {path}")
+
+    prefix = "bias" if bias else "chrombpnet_nobias"
+    removable.extend(scores / f"{prefix}.{head}_scores.h5" for head in ("profile", "counts"))
+    removable.append(evaluation / "bias_predictions.h5")
+    if not bias:
+        removable.append(evaluation / "chrombpnet_predictions.h5")
+
+
+def digest(path):
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            sha.update(block)
+    return sha.digest()
+
+
+def metadata(st):
+    return st.st_size, st.st_mode, st.st_uid, st.st_gid
+
+
+def unchanged(path, original):
+    current = path.lstat()
+    return (os.path.samestat(current, original) and current.st_mtime_ns == original.st_mtime_ns
+            and metadata(current) == metadata(original))
+
+
+def share_tracks(paths):
+    if not all(local_file(p) for p in paths):
+        return "skipped (missing or symlinked track)"
+    before = [p.lstat() for p in paths]
+    if not before[0].st_size or len({metadata(s) for s in before}) != 1:
+        return "skipped (empty or mismatched metadata)"
+    unique = {(s.st_dev, s.st_ino): p for s, p in zip(before, paths)}
+    if len(unique) == 1:
+        return "already shared"
+    if len({digest(p) for p in unique.values()}) != 1:
+        return "skipped (different SHA-256 digests)"
+    source = paths[0]
+    linked = 0
+    for path, original in zip(paths[1:], before[1:]):
+        if os.path.samestat(original, before[0]):
+            continue
+        if not unchanged(source, before[0]) or not unchanged(path, original):
+            raise OSError("track changed during verification")
+        temp = path.with_name(f".bigwig-{uuid.uuid4().hex}")
+        os.link(source, temp, follow_symlinks=False)
+        try:
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+        linked += 1
+    return f"hard-linked {linked} identical copies"
+
+
+check_run(root / "bias/global", bias=True)
+groups = {}
+for cluster in clusters:
+    folds = [root / "models" / cluster / f"fold_{i}" for i in range(5)]
+    for fold in folds:
+        check_run(fold)
+    groups[cluster] = [fold / "auxiliary/data_unstranded.bw" for fold in folds]
+
+removed = 0
+for path in removable:
+    if local_file(path):
+        path.unlink()
+        removed += 1
+print(f"Removed {removed} evaluation predictions and attribution inputs.")
+for cluster, tracks in groups.items():
+    try:
+        print(f"BigWig [{cluster}]: {share_tracks(tracks)}")
+    except OSError as error:
+        print(f"Warning: BigWig linking incomplete for {cluster}: {error}", file=sys.stderr)
+PY
+    rm -rf -- "$TMP_DIR"
+else
+    echo "Skipping cleanup. Scratch directory: $TMP_DIR"
 fi
 
 echo "=================================================="

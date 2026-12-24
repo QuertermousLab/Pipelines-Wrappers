@@ -462,6 +462,7 @@ You can override default paths (hg38) using flags:
 | **`--engine`** | Engine installed in the active environment | jax |
 | **`--device`** | cuda or cpu | cuda |
 | **`--motif-db`** | human, mouse, chrombpnet (legacy) or a MEME file | human |
+| **`--keep-intermediates`** | Skip cleanup and BigWig deduplication | Disabled |
 | **`-s`** | Enable advanced downsampling (Robust Scaled Knee + Proportional Fallback) | Disabled                                             |
 | **`-t`** | Target peak count for downsampling (requires `-s`)           | 300000                                               |
 | **`-b`** | Bias fragments file (`.tsv.gz`)                              | Auto-merge from input list                           |
@@ -482,10 +483,12 @@ The script writes outputs in the working directory. Each completed JAX fold cont
 ├── macs2/          # MACS2 peaks, logs, and final union peak files
 ├── bias/           # Global bias model output (bias.keras)
 ├── models/         # Final ChromBPNet models (organized per cluster/fold)
-└── tmp/            # Intermediate files (can be safely deleted after a successful run)
+└── tmp/            # Private scratch directory for each invocation
 ```
 
+After the shared bias run and all five folds of every listed cluster succeed, the wrapper verifies the outputs, including resumed folds. It removes this run's scratch directory, held-out predictions and raw attribution inputs. Models, filtered peaks, QC reports, TF-MoDISco results and variant scores are retained. Use `--keep-intermediates` to retain the raw files for further analysis.
 
+Within a cluster, the five `auxiliary/data_unstranded.bw` paths share one file via hard links only when sizes, permissions, ownership and SHA-256 digests match. Replace a path with a separate copy before editing a single fold in place.
 
 ------
 
